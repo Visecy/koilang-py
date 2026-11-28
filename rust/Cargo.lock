@@ -16,7 +16,7 @@ checksum = "9330f8b2ff13f34540b44e946ef35111825727b38d33286ef986142615121801"
 
 [[package]]
 name = "core"
-version = "2.0.0-beta.1"
+version = "2.0.0-beta.2"
 dependencies = [
  "koicore",
  "pyo3",
@@ -48,9 +48,9 @@ dependencies = [
 
 [[package]]
 name = "koicore"
-version = "0.2.2"
+version = "0.2.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a0ef7c8196e9cb954d536418c6011fe53784c56d7258c4c1a6ba81314555926a"
+checksum = "5b50c31dd70e79efcb7ce87b59d8f3d4514c4cd4a15f6f34d6e8f57fe5350a2f"
 dependencies = [
  "encoding_rs",
  "nom",
