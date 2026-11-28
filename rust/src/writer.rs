@@ -61,7 +61,7 @@ impl WriterTarget {
 /// This class provides ways to select specific parameters for custom formatting
 /// rules. You can select parameters either by their position (0-based index)
 /// in the parameter list or by their name for composite parameters.
-#[pyclass(name = "ParamFormatSelector", module = "koilang.core.writer")]
+#[pyclass(name = "ParamFormatSelector", module = "koilang.core.writer", from_py_object)]
 #[derive(Debug, PartialEq, Clone)]
 pub enum PyParamFormatSelector {
     /// Select parameter by position (0-based index)

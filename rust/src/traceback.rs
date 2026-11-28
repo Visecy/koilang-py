@@ -19,7 +19,7 @@ use pyo3::types::PyDict;
 /// including the file path, line number, and the actual line content.
 /// This information is crucial for debugging parsing issues and
 /// providing meaningful error messages to users.
-#[pyclass(name = "KoiParserLineSource", module = "koilang.core.traceback")]
+#[pyclass(name = "KoiParserLineSource", module = "koilang.core.traceback", from_py_object)]
 #[derive(Clone)]
 pub struct PyParserLineSource {
     /// Source file path
@@ -85,7 +85,7 @@ impl From<ParserLineSource> for PyParserLineSource {
 /// detailed information about where in the parsing process an error occurred.
 /// It includes line numbers, column ranges, context information, and can have
 /// nested child entries for complex parsing scenarios.
-#[pyclass(name = "TracebackEntry", module = "koilang.core.traceback")]
+#[pyclass(name = "TracebackEntry", module = "koilang.core.traceback", from_py_object)]
 #[derive(Clone)]
 pub struct PyTracebackEntry {
     /// Internal Rust TracebackEntry instance
