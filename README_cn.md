@@ -1,3 +1,7 @@
+<div align="center">
+  <img src="https://raw.githubusercontent.com/Visecy/koicore/master/assets/koilang_banner.svg" width="800" alt="KoiLang banner">
+</div>
+
 # KoiLang Python
 
 [KoiLang](https://github.com/Visecy/koicore) 的 Python 绑定和运行时，KoiLang 是一种专为叙事内容、交互式小说和对话驱动应用设计的标记语言。

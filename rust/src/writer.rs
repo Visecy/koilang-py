@@ -42,12 +42,26 @@ impl Write for WriterTarget {
     }
 }
 
+impl WriterTarget {
+    /// Flush and close the underlying output resource.
+    ///
+    /// For Rust files this flushes the underlying `File`; the OS file is closed
+    /// when the `File` is dropped. For Python file-like objects this calls their
+    /// `.close()` method.
+    fn close(&mut self) -> io::Result<()> {
+        match self {
+            Self::Py(w) => w.close(),
+            Self::Rust(f) => f.flush(),
+        }
+    }
+}
+
 /// Selector for parameter format configuration
 ///
 /// This class provides ways to select specific parameters for custom formatting
 /// rules. You can select parameters either by their position (0-based index)
 /// in the parameter list or by their name for composite parameters.
-#[pyclass(name = "ParamFormatSelector", module = "koilang.core.writer")]
+#[pyclass(name = "ParamFormatSelector", module = "koilang.core.writer", from_py_object)]
 #[derive(Debug, PartialEq, Clone)]
 pub enum PyParamFormatSelector {
     /// Select parameter by position (0-based index)
@@ -224,8 +238,23 @@ impl From<PyWriterConfig> for WriterConfig {
 /// and can apply custom formatting rules for specific commands or parameters.
 #[pyclass(name = "Writer", module = "koilang.core.writer")]
 pub struct PyWriter {
-    /// Internal Rust Writer instance
-    pub writer: Writer<WriterTarget>,
+    /// Internal Rust Writer instance; `None` after `close()`
+    pub writer: Option<Writer<WriterTarget>>,
+    /// Whether the writer has been explicitly closed
+    closed: bool,
+}
+
+impl PyWriter {
+    /// Return a mutable reference to the inner writer if it is still open.
+    ///
+    /// Raises:
+    ///     ValueError: If the writer has already been closed
+    fn ensure_open(&mut self) -> PyResult<&mut Writer<WriterTarget>> {
+        match self.writer.as_mut() {
+            Some(writer) => Ok(writer),
+            None => Err(PyValueError::new_err("I/O operation on closed writer")),
+        }
+    }
 }
 
 #[pymethods]
@@ -275,7 +304,8 @@ impl PyWriter {
         let writer_config = config.map(|c| WriterConfig::from(c)).unwrap_or_default();
 
         Ok(Self {
-            writer: Writer::new(target, writer_config),
+            writer: Some(Writer::new(target, writer_config)),
+            closed: false,
         })
     }
 
@@ -290,9 +320,8 @@ impl PyWriter {
     /// Raises:
     ///     ValueError: If writing fails
     pub fn write_command(&mut self, command: &PyCommand) -> PyResult<()> {
-        self.writer
-            .write_command(&command.inner)
-            .map_err(|e| e.into())
+        let writer = self.ensure_open()?;
+        writer.write_command(&command.inner).map_err(|e| e.into())
     }
 
     /// Write a command with custom formatting options
@@ -338,7 +367,8 @@ impl PyWriter {
             Some(&param_opt_refs)
         };
 
-        self.writer
+        let writer = self.ensure_open()?;
+        writer
             .write_command_with_options(&command.inner, opt_ref, param_opt)
             .map_err(|e| e.into())
     }
@@ -347,14 +377,18 @@ impl PyWriter {
     ///
     /// This affects subsequent command writes by adding one level of indentation.
     pub fn inc_indent(&mut self) {
-        self.writer.inc_indent();
+        if let Ok(writer) = self.ensure_open() {
+            writer.inc_indent();
+        }
     }
 
     /// Decrease the indentation level by 1, but not below 0
     ///
     /// Ensures indentation never goes below zero.
     pub fn dec_indent(&mut self) {
-        self.writer.dec_indent();
+        if let Ok(writer) = self.ensure_open() {
+            writer.dec_indent();
+        }
     }
 
     /// Get the current indentation level
@@ -362,7 +396,7 @@ impl PyWriter {
     /// Returns:
     ///     Current indentation level as integer
     pub fn get_indent(&self) -> usize {
-        self.writer.get_indent()
+        self.writer.as_ref().map(|w| w.get_indent()).unwrap_or(0)
     }
 
     /// Write a newline character
@@ -373,15 +407,44 @@ impl PyWriter {
     /// Raises:
     ///     ValueError: If writing fails
     pub fn newline(&mut self) -> PyResult<()> {
-        self.writer
+        let writer = self.ensure_open()?;
+        writer
             .newline()
             .map_err(|e| PyValueError::new_err(format!("Failed to write newline: {}", e)))
     }
 
     /// Explicitly close the writer, flushing any remaining content
+    ///
+    /// This method is idempotent: calling it multiple times has no effect.
+    /// After closing, any further write operations will raise ValueError.
     pub fn close(&mut self) -> PyResult<()> {
-        // We'll figure out how to flush koicore::Writer later
-        // For now, at least this compiles
+        if self.closed {
+            return Ok(());
+        }
+
+        if let Some(mut writer) = self.writer.take() {
+            let target = writer.as_mut();
+            let flush_err = target.flush().err();
+            let close_err = target.close().err();
+            self.closed = true;
+            drop(writer);
+
+            if let Some(e) = flush_err {
+                return Err(PyValueError::new_err(format!(
+                    "Failed to flush writer: {}",
+                    e
+                )));
+            }
+            if let Some(e) = close_err {
+                return Err(PyValueError::new_err(format!(
+                    "Failed to close writer: {}",
+                    e
+                )));
+            }
+        } else {
+            self.closed = true;
+        }
+
         Ok(())
     }
 

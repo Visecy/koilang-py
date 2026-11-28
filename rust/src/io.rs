@@ -36,6 +36,25 @@ impl PyIoWrapper {
             read_buffer: Vec::new(),
         })
     }
+
+    /// Close the underlying Python IO object.
+    ///
+    /// Calls the Python object's `close()` method under the GIL.
+    ///
+    /// Returns:
+    ///     `Ok(())` if the object was closed successfully.
+    ///
+    /// Raises:
+    ///     `io::Error`: If the Python `close()` call fails.
+    pub fn close(&mut self) -> io::Result<()> {
+        Python::attach(|py| {
+            let py_obj = self.py_object.bind(py);
+            py_obj
+                .call_method0("close")
+                .map_err(io::Error::other)?;
+            Ok(())
+        })
+    }
 }
 
 impl Deref for PyIoWrapper {

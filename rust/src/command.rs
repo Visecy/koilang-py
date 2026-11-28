@@ -143,7 +143,7 @@ fn rs_parameter_to_py<'py>(param: &Parameter, py: Python<'py>) -> PyResult<Bound
 ///
 /// This class provides convenient access to both positional args and named kwargs,
 /// making it easy to work with KoiLang commands in Python code.
-#[pyclass(name = "Command", module = "koilang.core.command", eq)]
+#[pyclass(name = "Command", module = "koilang.core.command", eq, skip_from_py_object)]
 #[derive(Clone, PartialEq)]
 pub struct PyCommand {
     /// Internal Rust Command instance
