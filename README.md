@@ -1,3 +1,7 @@
+<div align="center">
+  <img src="https://raw.githubusercontent.com/Visecy/koicore/master/assets/koilang_banner.svg" width="800" alt="KoiLang banner">
+</div>
+
 # KoiLang Python
 
 Python bindings and runtime for [KoiLang](https://github.com/Visecy/koicore), a markup language designed for narrative content, interactive fiction, and dialogue-driven applications.
