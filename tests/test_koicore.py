@@ -4,7 +4,9 @@ Comprehensive unit tests for koicore Python bindings
 Tests all public API bindings to ensure complete synchronization with Rust implementation.
 """
 
+import gc
 import io
+from pathlib import Path
 from typing import IO
 
 import pytest
@@ -204,7 +206,7 @@ def test_write_command_with_named_param_options():
     assert "val(0b1111011)" in result
 
 
-def test_writer_close_then_write_raises(tmp_path):
+def test_writer_close_then_write_raises(tmp_path: Path) -> None:
     output_file = tmp_path / "test_close_then_write.koi"
     writer = Writer(str(output_file))
     writer.write_command(Command("before", ["close"]))
@@ -214,7 +216,7 @@ def test_writer_close_then_write_raises(tmp_path):
         writer.write_command(Command("after", ["close"]))
 
 
-def test_writer_double_close_ok(tmp_path):
+def test_writer_double_close_ok(tmp_path: Path) -> None:
     output_file = tmp_path / "test_double_close.koi"
     writer = Writer(str(output_file))
     writer.write_command(Command("data", [1]))
@@ -225,7 +227,7 @@ def test_writer_double_close_ok(tmp_path):
     assert "#data 1" in content
 
 
-def test_writer_closes_python_io():
+def test_writer_closes_python_io() -> None:
     class CloseableIO(io.StringIO):
         def __init__(self) -> None:
             super().__init__()
@@ -245,7 +247,7 @@ def test_writer_closes_python_io():
     assert output.close_count == 1
 
 
-def test_writer_context_manager_closes_file(tmp_path):
+def test_writer_context_manager_closes_file(tmp_path: Path) -> None:
     output_file = tmp_path / "test_cm_closed.koi"
 
     with Writer(str(output_file)) as writer:
@@ -253,3 +255,47 @@ def test_writer_context_manager_closes_file(tmp_path):
 
     content = output_file.read_text()
     assert "#ctx mgr" in content
+
+
+def test_writer_drop_does_not_close_python_io() -> None:
+    class CloseableIO(io.StringIO):
+        def __init__(self) -> None:
+            super().__init__()
+            self.close_count = 0
+
+        def close(self) -> None:
+            self.close_count += 1
+            super().close()
+
+    output = CloseableIO()
+    writer = Writer(output)
+    writer.write_command(Command("drop", ["me"]))
+    value = output.getvalue()
+
+    del writer
+    gc.collect()
+
+    assert output.close_count == 0
+    assert "#drop me" in value
+
+
+def test_writer_close_failure_still_closes() -> None:
+    class BadIO(io.StringIO):
+        def __init__(self) -> None:
+            super().__init__()
+            self.close_count = 0
+
+        def close(self) -> None:
+            self.close_count += 1
+            raise RuntimeError("close failed")
+
+    output = BadIO()
+    writer = Writer(output)
+    writer.write_command(Command("bad", ["io"]))
+
+    with pytest.raises(ValueError, match="Failed to close writer"):
+        writer.close()
+
+    assert output.close_count == 1
+    with pytest.raises(ValueError, match="closed writer"):
+        writer.write_command(Command("after", ["fail"]))
