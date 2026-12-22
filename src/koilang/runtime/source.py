@@ -1,0 +1,135 @@
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass, field
+from typing import IO, Dict, List, Literal, Optional, Protocol, Union
+
+from ..core import Command, Parser
+from ..types import StrPathLike
+
+
+@dataclass(frozen=True)
+class SourceId:
+    """Unique identifier for a loaded script source."""
+
+    kind: Literal["named", "anonymous"]
+    value: Union[str, int]
+
+    @classmethod
+    def named(cls, key: str) -> SourceId:
+        return cls(kind="named", value=key)
+
+    @classmethod
+    def anonymous(cls, ident: int) -> SourceId:
+        return cls(kind="anonymous", value=ident)
+
+    @property
+    def is_named(self) -> bool:
+        return self.kind == "named"
+
+    def as_str(self) -> Optional[str]:
+        if self.kind == "named":
+            return str(self.value)
+        return None
+
+    def __str__(self) -> str:
+        if self.kind == "named":
+            return str(self.value)
+        return f"<anon:{self.value}>"
+
+
+@dataclass(frozen=True)
+class EntryPoint:
+    """Entry location within a target script unit."""
+
+    kind: Literal["start", "position", "label"]
+    position: Optional[int] = None
+    label: Optional[str] = None
+
+    @classmethod
+    def start(cls) -> EntryPoint:
+        return cls(kind="start")
+
+    @classmethod
+    def at_position(cls, position: int) -> EntryPoint:
+        return cls(kind="position", position=position)
+
+    @classmethod
+    def at_label(cls, label: str) -> EntryPoint:
+        return cls(kind="label", label=label)
+
+
+@dataclass(frozen=True)
+class CallFrameInfo:
+    """Read-only snapshot of an active execution frame for diagnostics."""
+
+    source_id: SourceId
+    display_name: str
+    position: Optional[int]
+
+    def __str__(self) -> str:
+        if self.position is not None:
+            return f"{self.display_name}@{self.position}"
+        return self.display_name
+
+
+class SourceResolver(Protocol):
+    """Two-step pluggable source resolver."""
+
+    def resolve_id(self, target: str, current: Optional[SourceId]) -> SourceId:
+        """Resolve target relative to current into a canonical SourceId."""
+        ...
+
+    def open(self, source_id: SourceId) -> Union[StrPathLike, IO[str]]:
+        """Open a file path or IO[str] for the given resolved SourceId."""
+        ...
+
+
+class FileSourceResolver:
+    """Default local filesystem resolver supporting relative paths."""
+
+    def resolve_id(self, target: str, current: Optional[SourceId]) -> SourceId:
+        if os.path.isabs(target):
+            combined = target
+        elif current is not None and current.is_named:
+            cur_path = current.as_str() or ""
+            base = os.path.dirname(cur_path)
+            combined = os.path.join(base, target) if base else target
+        else:
+            combined = os.path.abspath(target)
+
+        if os.path.exists(combined):
+            normalized = os.path.realpath(combined)
+        else:
+            normalized = os.path.normpath(os.path.abspath(combined))
+        return SourceId.named(normalized)
+
+    def open(self, source_id: SourceId) -> Union[StrPathLike, IO[str]]:
+        path = source_id.as_str()
+        if path is None:
+            raise ValueError(
+                f"FileSourceResolver cannot open anonymous source {source_id}"
+            )
+        if not os.path.exists(path):
+            raise FileNotFoundError(f"Source file not found: {path}")
+        return path
+
+
+@dataclass
+class _ScriptUnit:
+    id: SourceId
+    resolved_id: Optional[SourceId]
+    display_name: str
+    parser: Optional[Parser]
+    commands: List[Command] = field(default_factory=list)
+    labels: Dict[str, int] = field(default_factory=dict)
+    labels_scanned_up_to: int = 0
+    eof_reached: bool = False
+    persistent: bool = False
+
+
+@dataclass
+class _CallFrame:
+    unit_id: SourceId
+    next_pos: int = 0
+    current_pos: Optional[int] = None

@@ -1,83 +1,116 @@
+from __future__ import annotations
+
+import contextlib
 import os
 import threading
 from typing import (
     IO,
     Any,
     Callable,
-    List,
-    Optional,
-    Union,
+    Dict,
     Generator,
+    List,
+    NoReturn,
+    Optional,
+    Tuple,
+    Union,
 )
 
-import contextlib
-
-from ..types import StrPathLike
 from ..core import Command, Parser
 from ..model import ParserConfig, WriterConfig
+from ..types import StrPathLike
 from .context import wrap_handler
+from .exception import (
+    CallSignal,
+    JumpSignal,
+    KoiCacheRequiredError,
+    KoiLabelNotFoundError,
+    KoiMaxCallDepthError,
+    KoiPositionError,
+    KoiRuntimeCommandNotFoundError,
+    KoiRuntimeError,
+    KoiSourceError,
+    ReturnSignal,
+    _ControlFlowSignal,
+)
 from .executor import Executor
+from .source import (
+    CallFrameInfo,
+    EntryPoint,
+    FileSourceResolver,
+    SourceId,
+    SourceResolver,
+    _CallFrame,
+    _ScriptUnit,
+)
 from .writer import Writer
-from .exception import KoiRuntimeCommandNotFoundError, JumpRequest, KoiRuntimeError
-
 
 Middleware = Callable[["Runtime", Command, Callable[[Command], Any]], Any]
+LabelExtractor = Callable[[Command], Optional[str]]
+SourceInput = Union[StrPathLike, IO[str]]
+
+DEFAULT_MAX_CALL_DEPTH = 64
 
 
 class Runtime:
-    """The central orchestration layer for KoiLang execution.
+    """The central orchestration layer for single- and multi-file KoiLang execution.
 
-    The Runtime handles the execution loop, environment stack management,
-    middleware dispatching, and advanced control flow features like command
-    caching and jumps.
-
-    Args:
-        middleware: An optional list of Middleware functions to wrap command execution.
-        config: Optional ParserConfig for customizing the underlying parser.
+    Splits execution state into per-source units (`_units`) and an explicit
+    call-frame stack (`_call_stack`) driven by a single-level trampoline loop.
     """
 
     def __init__(
         self,
         middleware: Optional[List[Middleware]] = None,
         config: Optional[ParserConfig] = None,
+        *,
+        resolver: Optional[SourceResolver] = None,
+        label_extractor: Optional[LabelExtractor] = None,
+        max_call_depth: int = DEFAULT_MAX_CALL_DEPTH,
+        cache_enabled: bool = False,
     ) -> None:
         self.env_stack: List[Any] = []
         self.middleware: List[Middleware] = middleware or []
         self.parser_config: Optional[ParserConfig] = config
         self._current_command: Optional[Command] = None
 
-        # Cache-related attributes
-        self._cache_enabled: bool = False
-        self._command_cache: List[Command] = []
-        self._label_index: dict[str, int] = {}
-        self._current_position: int = -1
-        self._parser: Optional[Parser] = None
+        self._resolver: SourceResolver = resolver if resolver is not None else FileSourceResolver()
+        self._label_extractor: Optional[LabelExtractor] = label_extractor
+        self._max_call_depth: int = max_call_depth
+        self._cache_enabled: bool = cache_enabled
+        self._next_anon_id: int = 1
+
+        self._units: Dict[SourceId, _ScriptUnit] = {}
+        self._call_stack: List[_CallFrame] = []
+
         self._execution_notify_lock = threading.Lock()
         self._lifecycle_depth: int = 0
 
+    def set_resolver(self, resolver: SourceResolver) -> None:
+        """Replace the source resolver used for path-based targets."""
+        self._resolver = resolver
+
+    def set_label_extractor(self, extractor: Optional[LabelExtractor]) -> None:
+        """Configure the default label extractor used for lazy label probing."""
+        self._label_extractor = extractor
+
+    def set_max_call_depth(self, depth: int) -> None:
+        """Set maximum allowed call depth (0 disables the limit)."""
+        self._max_call_depth = depth
+
+    @property
+    def max_call_depth(self) -> int:
+        return self._max_call_depth
+
     def env_enter(self, env: Any) -> None:
-        """Push a new environment onto the stack.
-
-        Subsequent commands will look for 'do_<name>' or 'at_<name>' methods
-        starting from the top-most environment.
-
-        Args:
-            env: Any Python object with command handler methods.
-        """
+        """Push a new environment onto the stack."""
         self.env_stack.append(env)
         with self._execution_notify_lock:
             if self._lifecycle_depth > 0:
                 self._notify_lifecycle("@start", env)
 
     def env_exit(self, env: Any = None, recursive: bool = False) -> None:
-        """Pop the specified environment from the stack.
-
-        Args:
-            env: The environment object to remove. Must be at the top of the stack.
-
-        Raises:
-            ValueError: If the environment to exit is not at the top of the stack.
-        """
+        """Pop the specified environment from the stack."""
         if recursive:
             if env is None:
                 raise ValueError("Recursive exit requires an environment")
@@ -103,12 +136,9 @@ class Runtime:
 
     @contextlib.contextmanager
     def run_session(self) -> Generator[None, None, None]:
-        """A context manager to group multiple executions into a single lifecycle session.
-
-        Lifecycle hooks (at_start, at_end) are only called when entering/exiting the outermost session.
-        """
+        """Group multiple executions into a single `@start` / `@end` lifecycle session."""
         with self._execution_notify_lock:
-            is_outer = (self._lifecycle_depth == 0)
+            is_outer = self._lifecycle_depth == 0
             self._lifecycle_depth += 1
             if is_outer:
                 self._notify_lifecycle("@start")
@@ -118,73 +148,147 @@ class Runtime:
         finally:
             with self._execution_notify_lock:
                 self._lifecycle_depth -= 1
-                is_outer_end = (self._lifecycle_depth == 0)
+                is_outer_end = self._lifecycle_depth == 0
                 if is_outer_end:
                     self._notify_lifecycle("@end")
 
-    def execute(self, source: Union[StrPathLike, IO[str]]) -> None:
-        """Start execution of KoiLang content from a source.
+    def execute(
+        self,
+        source: SourceInput,
+        *,
+        position: Optional[int] = None,
+        label: Optional[str] = None,
+        find_label: Optional[LabelExtractor] = None,
+    ) -> None:
+        """Execute KoiLang content from a path or file-like object via the trampoline loop."""
+        if self._call_stack:
+            raise KoiRuntimeError(
+                "Execution already in progress; use call() or jump() inside handlers",
+                runtime=self,
+                call_stack=self.call_stack(),
+            )
 
-        Args:
-            source: A filename (str) or a file-like object (IO[str]).
-        """
-        if self._parser is not None:
-            raise KoiRuntimeError("Parser already initialized", runtime=self)
+        entry = self._make_entry(position=position, label=label)
         with self.run_session():
             try:
-                parser = Parser(source, config=self.parser_config)
-                self._parser = parser
-                self._current_position = -1
-
-                while True:
-                    self._current_position += 1
-
-                    # Fetch command
-                    if self._cache_enabled and self._current_position < len(self._command_cache):
-                        # From cache
-                        cmd = self._command_cache[self._current_position]
-                    else:
-                        # Beyond cache or cache disabled
-                        cmd = parser.next_command()
-                        if cmd is None:
-                            break
-
-                        if self._cache_enabled:
-                            self._command_cache.append(cmd)
-                            # Sync position to cache index in case it was just enabled
-                            self._current_position = len(self._command_cache) - 1
-
+                unit_id, start_pos = self._resolve_target_and_entry(
+                    source, entry, find_label=find_label
+                )
+                self._call_stack.append(
+                    _CallFrame(unit_id=unit_id, next_pos=start_pos, current_pos=None)
+                )
+                self._trampoline_loop()
+            except KoiRuntimeError as err:
+                err.with_call_stack(self.call_stack())
+                raise
+            except Exception as err:
+                stack = self.call_stack()
+                if stack:
                     try:
-                        self._dispatch(cmd)
-                    except JumpRequest as jump:
-                        if jump.runtime is not self:
-                            raise KoiRuntimeError("Jump request from another runtime", runtime=jump.runtime) from None
-                        # Handle jump by setting position
-                        # The loop will increment it, so we set it to target - 1
-                        self._current_position = jump.position - 1
+                        setattr(err, "call_stack", stack)
+                    except Exception:
+                        pass
+                raise
             finally:
-                self._parser = None
+                while self._call_stack:
+                    frame = self._call_stack.pop()
+                    self._cleanup_unit_if_unused(frame.unit_id)
+                self._current_command = None
+
+    def _trampoline_loop(self) -> None:
+        while self._call_stack:
+            top_frame = self._call_stack[-1]
+            unit = self._units[top_frame.unit_id]
+
+            if self._cache_enabled and top_frame.next_pos < len(unit.commands):
+                exec_pos = top_frame.next_pos
+                cmd = unit.commands[exec_pos]
+            elif unit.parser is not None:
+                cmd = unit.parser.next_command()
+                if cmd is None:
+                    unit.eof_reached = True
+                    unit.parser = None
+                    popped = self._call_stack.pop()
+                    self._cleanup_unit_if_unused(popped.unit_id)
+                    continue
+                if self._cache_enabled:
+                    unit.commands.append(cmd)
+                    exec_pos = len(unit.commands) - 1
+                else:
+                    exec_pos = top_frame.next_pos
+            else:
+                popped = self._call_stack.pop()
+                self._cleanup_unit_if_unused(popped.unit_id)
+                continue
+
+            top_frame.current_pos = exec_pos
+            top_frame.next_pos = exec_pos + 1
+
+            try:
+                self._dispatch(cmd)
+            except _ControlFlowSignal as sig:
+                if sig.runtime is not self:
+                    raise KoiRuntimeError(
+                        "Control flow signal from another runtime",
+                        runtime=sig.runtime,
+                        call_stack=self.call_stack(),
+                    ) from None
+
+                if isinstance(sig, JumpSignal):
+                    target_unit_id, target_pos = self._resolve_target_and_entry(
+                        sig.target,
+                        sig.entry,
+                        find_label=sig.find_label,
+                        allow_eof_pos=sig.allow_eof_pos,
+                    )
+                    if sig.target is None:
+                        self._call_stack[-1].next_pos = target_pos
+                    else:
+                        old_frame = self._call_stack.pop()
+                        self._cleanup_unit_if_unused(old_frame.unit_id)
+                        self._call_stack.append(
+                            _CallFrame(
+                                unit_id=target_unit_id,
+                                next_pos=target_pos,
+                                current_pos=None,
+                            )
+                        )
+                elif isinstance(sig, CallSignal):
+                    if (
+                        self._max_call_depth > 0
+                        and len(self._call_stack) >= self._max_call_depth
+                    ):
+                        raise KoiMaxCallDepthError(
+                            self._max_call_depth,
+                            runtime=self,
+                            call_stack=self.call_stack(),
+                        )
+                    target_unit_id, target_pos = self._resolve_target_and_entry(
+                        sig.target,
+                        sig.entry,
+                        find_label=sig.find_label,
+                    )
+                    self._call_stack.append(
+                        _CallFrame(
+                            unit_id=target_unit_id,
+                            next_pos=target_pos,
+                            current_pos=None,
+                        )
+                    )
+                elif isinstance(sig, ReturnSignal):
+                    old_frame = self._call_stack.pop()
+                    self._cleanup_unit_if_unused(old_frame.unit_id)
 
     def get_executor(self) -> Executor:
-        """Create an Executor instance tied to this runtime.
-
-        The Executor provides a programmatic way to trigger commands within the
-        current runtime state.
-        """
+        """Create an Executor instance tied to this runtime."""
         return Executor(self)
 
     def get_writer(
         self,
-        target: Union[StrPathLike, IO[str]],
-        config: Optional["WriterConfig"] = None,
+        target: SourceInput,
+        config: Optional[WriterConfig] = None,
     ) -> Writer:
-        """Create a Writer instance.
-
-        If config is not provided, it creates a default one and inherits
-        command_threshold from this runtime's parser_config.
-        """
-        from ..model import WriterConfig
-
+        """Create a Writer instance inheriting command_threshold when config is omitted."""
         if config is None:
             config = WriterConfig()
             if self.parser_config:
@@ -204,11 +308,14 @@ class Runtime:
         if not self.middleware:
             return self._execute_command(cmd)
 
-        # Build the middleware chain using direct iteration
         def execute_with_middleware(index: int, current_cmd: Command) -> Any:
             if index >= len(self.middleware):
                 return self._execute_command(current_cmd)
-            return self.middleware[index](self, current_cmd, lambda c: execute_with_middleware(index + 1, c))
+            return self.middleware[index](
+                self,
+                current_cmd,
+                lambda c: execute_with_middleware(index + 1, c),
+            )
 
         return execute_with_middleware(0, cmd)
 
@@ -232,159 +339,462 @@ class Runtime:
         self._current_command = cmd
         try:
             method_name = self._get_method_name(cmd.name)
-
-            # Search for handler in the environment stack, from top to bottom
             for env in reversed(self.env_stack):
                 if hasattr(env, method_name):
                     return self._execute_on_env(env, method_name, cmd)
             else:
                 if cmd.name != "@annotation":
-                    raise KoiRuntimeCommandNotFoundError(f"Command '{cmd.name}' not found", runtime=self)
+                    raise KoiRuntimeCommandNotFoundError(
+                        f"Command '{cmd.name}' not found", runtime=self
+                    )
         finally:
             self._current_command = None
 
-    # Cache management methods
+    # --- Internal source / unit management ---
+
+    def _alloc_anonymous_id(self) -> SourceId:
+        ident = self._next_anon_id
+        self._next_anon_id += 1
+        return SourceId.anonymous(ident)
+
+    def _cleanup_unit_if_unused(self, unit_id: SourceId) -> None:
+        if any(f.unit_id == unit_id for f in self._call_stack):
+            return
+        unit = self._units.get(unit_id)
+        if unit is not None and not unit.persistent:
+            del self._units[unit_id]
+
+    @staticmethod
+    def _make_entry(
+        *,
+        position: Optional[int] = None,
+        label: Optional[str] = None,
+    ) -> EntryPoint:
+        if position is not None and label is not None:
+            raise ValueError("Cannot specify both 'position' and 'label'")
+        if position is not None:
+            return EntryPoint.at_position(position)
+        if label is not None:
+            return EntryPoint.at_label(label)
+        return EntryPoint.start()
+
+    def _fill_unit_cache_to(self, unit: _ScriptUnit, target_pos: int) -> None:
+        while len(unit.commands) <= target_pos:
+            if unit.parser is None:
+                unit.eof_reached = True
+                break
+            cmd = unit.parser.next_command()
+            if cmd is None:
+                unit.eof_reached = True
+                unit.parser = None
+                break
+            unit.commands.append(cmd)
+
+    def _resolve_entry_on_unit(
+        self,
+        unit: _ScriptUnit,
+        entry: EntryPoint,
+        *,
+        find_label: Optional[LabelExtractor] = None,
+        allow_eof_pos: bool = False,
+    ) -> int:
+        if entry.kind == "start":
+            return 0
+
+        if entry.kind == "position":
+            if not self._cache_enabled:
+                raise KoiCacheRequiredError(
+                    "Cache must be enabled for position jumps", runtime=self
+                )
+            assert entry.position is not None
+            pos = entry.position
+            if pos < 0:
+                raise KoiPositionError(
+                    f"Position must be non-negative, got {pos}", runtime=self
+                )
+            self._fill_unit_cache_to(unit, pos)
+            valid = pos < len(unit.commands) or (
+                allow_eof_pos and unit.eof_reached and pos == len(unit.commands)
+            )
+            if not valid:
+                raise KoiPositionError(
+                    f"Position {pos} not available (len={len(unit.commands)})",
+                    runtime=self,
+                )
+            return pos
+
+        if entry.kind == "label":
+            if not self._cache_enabled:
+                raise KoiCacheRequiredError(
+                    "Cache must be enabled for label jumps", runtime=self
+                )
+            assert entry.label is not None
+            target_label = entry.label
+            if target_label in unit.labels:
+                return unit.labels[target_label]
+
+            extractor = find_label if find_label is not None else self._label_extractor
+            if extractor is not None:
+                while unit.labels_scanned_up_to < len(unit.commands):
+                    idx = unit.labels_scanned_up_to
+                    unit.labels_scanned_up_to += 1
+                    found = extractor(unit.commands[idx])
+                    if found:
+                        unit.labels.setdefault(found, idx)
+                        if found == target_label:
+                            return idx
+
+                while unit.parser is not None:
+                    cmd = unit.parser.next_command()
+                    if cmd is None:
+                        unit.eof_reached = True
+                        unit.parser = None
+                        break
+                    idx = len(unit.commands)
+                    unit.commands.append(cmd)
+                    unit.labels_scanned_up_to = idx + 1
+                    found = extractor(cmd)
+                    if found:
+                        unit.labels.setdefault(found, idx)
+                        if found == target_label:
+                            return idx
+
+            raise KoiLabelNotFoundError(target_label, unit.display_name, runtime=self)
+
+        raise KoiRuntimeError(f"Unknown entry point kind: {entry.kind}", runtime=self)
+
+    def _resolve_target_and_entry(
+        self,
+        target: Optional[SourceInput],
+        entry: EntryPoint,
+        *,
+        find_label: Optional[LabelExtractor] = None,
+        allow_eof_pos: bool = False,
+    ) -> Tuple[SourceId, int]:
+        if entry.kind != "start" and not self._cache_enabled:
+            raise KoiCacheRequiredError(
+                f"Cache must be enabled for {entry.kind} entry", runtime=self
+            )
+
+        newly_created = False
+        if target is None:
+            if not self._call_stack:
+                raise KoiRuntimeError(
+                    "No active source for current target", runtime=self
+                )
+            unit_id = self._call_stack[-1].unit_id
+        elif isinstance(target, (str, os.PathLike)):
+            target_str = os.fspath(target)
+            current_logical = self.current_source()
+            try:
+                resolved_id = self._resolver.resolve_id(target_str, current_logical)
+            except KoiSourceError:
+                raise
+            except Exception as exc:
+                raise KoiSourceError(
+                    f"Failed to resolve source '{target_str}': {exc}", runtime=self
+                ) from exc
+
+            if self._cache_enabled and resolved_id in self._units:
+                unit_id = resolved_id
+            else:
+                try:
+                    opened = self._resolver.open(resolved_id)
+                except KoiSourceError:
+                    raise
+                except Exception as exc:
+                    raise KoiSourceError(
+                        f"Failed to open source '{resolved_id}': {exc}", runtime=self
+                    ) from exc
+
+                try:
+                    parser = Parser(opened, config=self.parser_config)
+                except Exception as exc:
+                    raise KoiSourceError(
+                        f"Failed to parse source '{resolved_id}': {exc}", runtime=self
+                    ) from exc
+
+                display_name = resolved_id.as_str() or str(resolved_id)
+                if self._cache_enabled:
+                    unit_key = resolved_id
+                    persistent = True
+                else:
+                    unit_key = self._alloc_anonymous_id()
+                    persistent = False
+
+                self._units[unit_key] = _ScriptUnit(
+                    id=unit_key,
+                    resolved_id=resolved_id,
+                    display_name=display_name,
+                    parser=parser,
+                    persistent=persistent,
+                )
+                unit_id = unit_key
+                newly_created = True
+        else:
+            display_name = str(getattr(target, "name", "<string>"))
+            try:
+                parser = Parser(target, config=self.parser_config)
+            except Exception as exc:
+                raise KoiSourceError(
+                    f"Failed to open direct source '{display_name}': {exc}",
+                    runtime=self,
+                ) from exc
+            unit_key = self._alloc_anonymous_id()
+            self._units[unit_key] = _ScriptUnit(
+                id=unit_key,
+                resolved_id=None,
+                display_name=display_name,
+                parser=parser,
+                persistent=False,
+            )
+            unit_id = unit_key
+            newly_created = True
+
+        try:
+            pos = self._resolve_entry_on_unit(
+                self._units[unit_id],
+                entry,
+                find_label=find_label,
+                allow_eof_pos=allow_eof_pos,
+            )
+            return unit_id, pos
+        except Exception:
+            if newly_created:
+                self._cleanup_unit_if_unused(unit_id)
+            raise
+
+    # --- Public cache, inspection & control-flow API ---
+
     def enable_cache(self) -> None:
-        """Enable command caching. If called during execution, caching starts from next command."""
+        """Enable command caching."""
         self._cache_enabled = True
 
     def disable_cache(self) -> None:
-        """Disable caching and clear all cached data."""
+        """Disable caching, clear cached commands/labels, and drop inactive cached units."""
         self._cache_enabled = False
-        self._command_cache.clear()
-        self._label_index.clear()
-        # Reset position to signal parser-only execution
-        self._current_position = -1
+        active_ids = {f.unit_id for f in self._call_stack}
+        for uid in list(self._units.keys()):
+            if uid not in active_ids:
+                del self._units[uid]
+        for unit in self._units.values():
+            unit.commands.clear()
+            unit.labels.clear()
+            unit.labels_scanned_up_to = 0
+            unit.persistent = False
 
     def is_cache_enabled(self) -> bool:
         """Check if caching is enabled."""
         return self._cache_enabled
 
+    def invalidate_source(self, source_id: SourceId) -> None:
+        """Invalidate a cached source so the next load re-opens it via the resolver."""
+        is_active = any(f.unit_id == source_id for f in self._call_stack)
+        if not is_active:
+            self._units.pop(source_id, None)
+            return
+        unit = self._units.pop(source_id, None)
+        if unit is not None:
+            anon_id = self._alloc_anonymous_id()
+            unit.id = anon_id
+            unit.persistent = False
+            for frame in self._call_stack:
+                if frame.unit_id == source_id:
+                    frame.unit_id = anon_id
+            self._units[anon_id] = unit
+
+    def current_source(self) -> Optional[SourceId]:
+        """Return the logical SourceId of the top call frame, or None if idle."""
+        if not self._call_stack:
+            return None
+        unit = self._units.get(self._call_stack[-1].unit_id)
+        if unit is None:
+            return None
+        return unit.resolved_id if unit.resolved_id is not None else unit.id
+
+    def current_position(self) -> Optional[int]:
+        """Return the current command index in the top frame, or None if idle."""
+        if not self._call_stack:
+            return None
+        return self._call_stack[-1].current_pos
+
     def get_current_position(self) -> int:
-        """Get the current execution position."""
+        """Get the current execution position (requires cache enabled)."""
         if not self._cache_enabled:
-            raise RuntimeError("Cache must be enabled to get position")
-        return self._current_position
+            raise KoiCacheRequiredError(
+                "Cache must be enabled to get position", runtime=self
+            )
+        pos = self.current_position()
+        if pos is None:
+            raise KoiRuntimeError("No active command execution", runtime=self)
+        return pos
+
+    def call_stack(self) -> List[CallFrameInfo]:
+        """Return a read-only snapshot of the current script call stack."""
+        result: List[CallFrameInfo] = []
+        for frame in self._call_stack:
+            unit = self._units.get(frame.unit_id)
+            if unit is not None:
+                logical_id = (
+                    unit.resolved_id if unit.resolved_id is not None else unit.id
+                )
+                result.append(
+                    CallFrameInfo(
+                        source_id=logical_id,
+                        display_name=unit.display_name,
+                        position=frame.current_pos,
+                    )
+                )
+        return result
 
     def register_label(self, label: str, position: Optional[int] = None) -> None:
-        """Register a label at the specified position (default: current position)."""
+        """Register a label in the current frame's script unit."""
         if not self._cache_enabled:
-            raise RuntimeError("Cache must be enabled to register labels")
-
-        pos = position if position is not None else self._current_position
-        if pos < 0 or pos >= len(self._command_cache):
-            raise ValueError(f"Invalid position {pos} for label '{label}'")
-
-        if label in self._label_index:
-            if self._label_index[label] == pos:
+            raise KoiCacheRequiredError(
+                "Cache must be enabled to register labels", runtime=self
+            )
+        if not self._call_stack:
+            raise KoiRuntimeError(
+                "No active call frame to register label", runtime=self
+            )
+        frame = self._call_stack[-1]
+        unit = self._units[frame.unit_id]
+        pos = position if position is not None else frame.current_pos
+        if pos is None or pos < 0 or pos >= len(unit.commands):
+            raise KoiPositionError(
+                f"Invalid position {pos} for label '{label}'", runtime=self
+            )
+        if label in unit.labels:
+            if unit.labels[label] == pos:
                 return
-            raise ValueError(f"Label '{label}' already registered at position {self._label_index[label]}")
+            raise ValueError(
+                f"Label '{label}' already registered at position {unit.labels[label]}"
+            )
+        unit.labels[label] = pos
 
-        self._label_index[label] = pos
+    def call(
+        self,
+        target: Optional[SourceInput] = None,
+        *,
+        position: Optional[int] = None,
+        label: Optional[str] = None,
+        find_label: Optional[LabelExtractor] = None,
+    ) -> NoReturn:
+        """Push a new frame onto the call stack and execute it until EOF or `ret()`."""
+        entry = self._make_entry(position=position, label=label)
+        if entry.kind != "start" and not self._cache_enabled:
+            raise KoiCacheRequiredError(
+                f"Cache must be enabled for call to {entry.kind}", runtime=self
+            )
+        raise CallSignal(target, entry, runtime=self, find_label=find_label)
 
-    def jump_to_position(self, position: int) -> None:
-        """Jump to a specific command position in the cache."""
-        if not self._cache_enabled:
-            raise RuntimeError("Cache must be enabled for jumps")
+    def jump(
+        self,
+        target: Optional[SourceInput] = None,
+        *,
+        position: Optional[int] = None,
+        label: Optional[str] = None,
+        find_label: Optional[LabelExtractor] = None,
+    ) -> NoReturn:
+        """Move or switch the current frame to `target` without pushing a return frame."""
+        entry = self._make_entry(position=position, label=label)
+        if entry.kind != "start" and not self._cache_enabled:
+            raise KoiCacheRequiredError(
+                f"Cache must be enabled for jump to {entry.kind}", runtime=self
+            )
+        raise JumpSignal(target, entry, runtime=self, find_label=find_label)
 
-        if position < 0:
-            raise ValueError("Position must be non-negative")
+    def ret(self) -> NoReturn:
+        """Return early from the current execution frame."""
+        raise ReturnSignal(runtime=self)
 
-        # If jumping forward, fill cache to target position
-        if position >= len(self._command_cache):
-            self._fill_cache_to(position)
-
-        # Validate position exists
-        if position >= len(self._command_cache):
-            raise ValueError(f"Position {position} not available")
-
-        # Raise exception to signal jump
-        raise JumpRequest(position, runtime=self)
+    def jump_to_position(self, position: int) -> NoReturn:
+        """Jump to a specific command position in the current unit."""
+        self.jump(None, position=position)
 
     def jump_to_label(
         self,
         label: str,
-        find_label: Optional[Callable[[Command], str | None]] = None,
-    ) -> None:
-        """Jump to a labeled command.
+        find_label: Optional[LabelExtractor] = None,
+    ) -> NoReturn:
+        """Jump to a labeled command in the current unit."""
+        self.jump(None, label=label, find_label=find_label)
 
-        If the label is not found and find_label is provided, it scans ahead
-        to find and register labels until the target is reached.
-        """
+    def scan_and_jump(
+        self, strategy: Callable[[Command, int], bool], offset: int = 0
+    ) -> NoReturn:
+        """Scan ahead in the current unit and jump to the first command matching strategy."""
         if not self._cache_enabled:
-            raise RuntimeError("Cache must be enabled for jumps")
+            raise KoiCacheRequiredError(
+                "Cache must be enabled for scanning", runtime=self
+            )
+        if not self._call_stack:
+            raise KoiRuntimeError("No active call frame for scanning", runtime=self)
 
-        if label not in self._label_index:
-            if find_label is None:
-                raise ValueError(f"Label '{label}' not found")
+        frame = self._call_stack[-1]
+        unit = self._units[frame.unit_id]
+        pos = (frame.current_pos + 1) if frame.current_pos is not None else frame.next_pos
 
-            # Try to find the label by probing
-            def strategy(cmd: Command, pos: int) -> bool:
-                found_name = find_label(cmd)
-                if found_name:
-                    # Automatically register what we found
-                    self.register_label(found_name, position=pos)
-                return found_name == label
-
-            self.probe_until(strategy)
-
-            # Re-check if we found it
-            if label not in self._label_index:
-                raise ValueError(f"Label '{label}' not found after probe")
-
-        self.jump_to_position(self._label_index[label])
-
-    def scan_and_jump(self, strategy: Callable[[Command, int], bool], offset: int = 0) -> None:
-        """Scan ahead from current position and jump to the first command that matches the strategy.
-
-        An optional offset can be applied to the target position (e.g. 1 to jump after the match).
-        """
-        if not self._cache_enabled:
-            raise RuntimeError("Cache must be enabled for scanning")
-
-        pos = self._current_position + 1
         while True:
-            if pos < len(self._command_cache):
-                cmd = self._command_cache[pos]
+            if pos < len(unit.commands):
+                cmd = unit.commands[pos]
             else:
-                if not self._parser:
-                    raise ValueError("Jump target not found before end of input")
-
-                cmd = self._parser.next_command()
+                if unit.parser is None:
+                    unit.eof_reached = True
+                    raise KoiRuntimeError(
+                        "Jump target not found before end of input", runtime=self
+                    )
+                cmd = unit.parser.next_command()
                 if cmd is None:
-                    raise ValueError("Jump target not found before end of input")
-
-                self._command_cache.append(cmd)
+                    unit.eof_reached = True
+                    unit.parser = None
+                    raise KoiRuntimeError(
+                        "Jump target not found before end of input", runtime=self
+                    )
+                unit.commands.append(cmd)
 
             if strategy(cmd, pos):
-                self.jump_to_position(pos + offset)
-                return
+                target_pos = pos + offset
+                if target_pos < 0:
+                    raise KoiPositionError(
+                        f"Jump target position {target_pos} cannot be negative",
+                        runtime=self,
+                    )
+                raise JumpSignal(
+                    None,
+                    EntryPoint.at_position(target_pos),
+                    runtime=self,
+                    allow_eof_pos=(offset > 0),
+                )
 
             pos += 1
 
     def probe_until(self, strategy: Callable[[Command, int], bool]) -> None:
-        """Scan ahead via the parser to fill the cache until the strategy returns True.
-
-        This is intended for forward-looking metadata registration (e.g. labels).
-        It does NOT trigger a jump.
-        """
+        """Scan ahead in the current unit to fill cache until strategy returns True."""
         if not self._cache_enabled:
-            raise RuntimeError("Cache must be enabled for probing")
+            raise KoiCacheRequiredError(
+                "Cache must be enabled for probing", runtime=self
+            )
+        if not self._call_stack:
+            return
 
-        pos = len(self._command_cache)
+        frame = self._call_stack[-1]
+        unit = self._units[frame.unit_id]
+        pos = (frame.current_pos + 1) if frame.current_pos is not None else 0
+
         while True:
-            # Check existing cache first (though usually called to look past it)
-            if pos < len(self._command_cache):
-                cmd = self._command_cache[pos]
+            if pos < len(unit.commands):
+                cmd = unit.commands[pos]
             else:
-                if not self._parser:
-                    return  # Exhausted
-
-                cmd = self._parser.next_command()
+                if unit.parser is None:
+                    unit.eof_reached = True
+                    return
+                cmd = unit.parser.next_command()
                 if cmd is None:
-                    return  # Exhausted
-
-                self._command_cache.append(cmd)
+                    unit.eof_reached = True
+                    unit.parser = None
+                    return
+                unit.commands.append(cmd)
 
             if strategy(cmd, pos):
                 return
@@ -397,8 +807,8 @@ class Runtime:
         end: str,
         alternative: Optional[str] = None,
         offset: int = 0,
-    ) -> None:
-        """Jump to the matching 'end' or 'alternative' marker, respecting nested 'start' markers."""
+    ) -> NoReturn:
+        """Jump to the matching 'end' or 'alternative' marker, respecting nesting."""
         depth = 1
 
         def strategy(cmd: Command, pos: int) -> bool:
@@ -414,15 +824,3 @@ class Runtime:
             return False
 
         self.scan_and_jump(strategy, offset=offset)
-
-    def _fill_cache_to(self, target_position: int) -> None:
-        """Fill cache with commands up to target position."""
-        if not self._parser:
-            raise RuntimeError("No active parser for cache filling")
-
-        while len(self._command_cache) <= target_position:
-            cmd = self._parser.next_command()
-            if cmd is None:
-                break  # End of input
-
-            self._command_cache.append(cmd)
