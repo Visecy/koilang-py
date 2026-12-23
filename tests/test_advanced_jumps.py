@@ -1,4 +1,5 @@
 import io
+from pathlib import Path
 from typing import Any
 from koilang.core import Command
 from koilang.runtime import (
@@ -198,37 +199,29 @@ def test_complex_interop() -> None:
     assert env.executed == ["loop_start", "loop_end", "loop_start", "loop_end"]
 
 
-def test_multiple_label_probe() -> None:
+def test_multiple_label_probe(tmp_path: Path) -> None:
     env = AdvancedEnv()
 
-    # Verify that during the search for 'end', other labels are registered.
-    source_with_probe = """
-#goto end
-#label L2
-#cmd logic_L2
-#label L3
-#cmd logic_L3
-#label end
-#cmd finished
-"""
+    script = tmp_path / "probe.koi"
+    script.write_text(
+        "#goto end\n#label L2\n#cmd logic_L2\n#label L3\n#cmd logic_L3\n#label end\n#cmd finished\n",
+        encoding="utf-8",
+    )
     runtime = Runtime()
     runtime.env_enter(env)
     runtime.enable_cache()
-    runtime.execute(io.StringIO(source_with_probe.strip()))
+    runtime.execute(script)
 
-    # 1. Verify primary jump reached its destination
     assert env.executed == ["finished"]
 
-    # 2. Verify that L2 and L3 were registered during the probe
-    # We check the internal label index directly for verification
-    assert "L2" in runtime._label_index
-    assert "L3" in runtime._label_index
+    unit = next(iter(runtime._units.values()))
+    assert "L2" in unit.labels
+    assert "L3" in unit.labels
 
-    # Also verify they point to correct positions in cache
-    l2_pos = runtime._label_index["L2"]
-    assert runtime._command_cache[l2_pos].name == "label"
-    assert runtime._command_cache[l2_pos].args[0] == "L2"
+    l2_pos = unit.labels["L2"]
+    assert unit.commands[l2_pos].name == "label"
+    assert unit.commands[l2_pos].args[0] == "L2"
 
-    l3_pos = runtime._label_index["L3"]
-    assert runtime._command_cache[l3_pos].name == "label"
-    assert runtime._command_cache[l3_pos].args[0] == "L3"
+    l3_pos = unit.labels["L3"]
+    assert unit.commands[l3_pos].name == "label"
+    assert unit.commands[l3_pos].args[0] == "L3"

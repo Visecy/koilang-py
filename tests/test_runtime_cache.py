@@ -1,13 +1,16 @@
 import io
+from pathlib import Path
 import pytest
 from koilang.runtime import (
+    KoiCacheRequiredError,
+    KoiPositionError,
     Runtime,
-    enable_cache,
     disable_cache,
+    enable_cache,
     get_current_position,
-    register_label,
-    jump_to_position,
     jump_to_label,
+    jump_to_position,
+    register_label,
 )
 
 
@@ -18,11 +21,10 @@ class CacheTestEnv:
 
     def do_cmd(self, value: str = "") -> None:
         self.executed_commands.append(f"cmd:{value}")
-        if enable_cache:
-            try:
-                self.positions.append(get_current_position())
-            except RuntimeError:
-                pass  # Cache not enabled
+        try:
+            self.positions.append(get_current_position())
+        except KoiCacheRequiredError:
+            pass  # Cache not enabled
 
     def do_label(self, name: str) -> None:
         register_label(name)
@@ -55,39 +57,43 @@ def test_cache_enable_disable() -> None:
     assert not runtime.is_cache_enabled()
 
 
-def test_cache_stores_commands() -> None:
-    """Verify commands are cached when cache is enabled."""
+def test_cache_stores_commands(tmp_path: Path) -> None:
+    """Verify commands are cached when cache is enabled for a named source."""
+    script = tmp_path / "script.koi"
+    script.write_text("#cmd a\n#cmd b\n#cmd c\n", encoding="utf-8")
+
     env = CacheTestEnv()
     runtime = Runtime()
     runtime.env_enter(env)
 
     runtime.enable_cache()
-    runtime.execute(io.StringIO("#cmd a\n#cmd b\n#cmd c\n"))
+    runtime.execute(script)
 
-    # Check that commands were cached
-    assert len(runtime._command_cache) == 3
-    assert runtime._command_cache[0].name == "cmd"
-    assert runtime._command_cache[1].name == "cmd"
-    assert runtime._command_cache[2].name == "cmd"
+    assert len(runtime._units) == 1
+    unit = next(iter(runtime._units.values()))
+    assert len(unit.commands) == 3
+    assert unit.commands[0].name == "cmd"
+    assert unit.commands[1].name == "cmd"
+    assert unit.commands[2].name == "cmd"
 
 
-def test_cache_cleared_on_disable() -> None:
+def test_cache_cleared_on_disable(tmp_path: Path) -> None:
     """Verify cleanup when cache is disabled."""
+    script = tmp_path / "script.koi"
+    script.write_text("#cmd a\n#cmd b\n", encoding="utf-8")
+
     env = CacheTestEnv()
     runtime = Runtime()
     runtime.env_enter(env)
 
     runtime.enable_cache()
-    runtime.execute(io.StringIO("#cmd a\n#cmd b\n"))
+    runtime.execute(script)
 
-    # Cache should have commands
-    assert len(runtime._command_cache) > 0
+    assert len(runtime._units) == 1
 
-    # Disable should clear everything
     runtime.disable_cache()
-    assert len(runtime._command_cache) == 0
-    assert len(runtime._label_index) == 0
-    assert runtime._current_position == -1
+    assert len(runtime._units) == 0
+    assert runtime.current_position() is None
 
 
 def test_jump_to_position() -> None:
@@ -205,23 +211,25 @@ def test_jump_without_cache_fails() -> None:
     runtime = Runtime()
     runtime.env_enter(env)
 
-    # Cache not enabled, should raise error
-    with pytest.raises(RuntimeError, match="Cache must be enabled"):
+    with pytest.raises(KoiCacheRequiredError):
         runtime.jump_to_position(0)
 
 
-def test_label_registration() -> None:
+def test_label_registration(tmp_path: Path) -> None:
     """Test explicit label registration API."""
+    script = tmp_path / "labels.koi"
+    script.write_text("#cmd a\n#label start\n#cmd b\n", encoding="utf-8")
+
     env = CacheTestEnv()
     runtime = Runtime()
     runtime.env_enter(env)
 
     runtime.enable_cache()
-    runtime.execute(io.StringIO("#cmd a\n#label start\n#cmd b\n"))
+    runtime.execute(script)
 
-    # Label should be registered at position 1
-    assert "start" in runtime._label_index
-    assert runtime._label_index["start"] == 1
+    unit = next(iter(runtime._units.values()))
+    assert "start" in unit.labels
+    assert unit.labels["start"] == 1
 
 
 def test_label_duplicate_fails() -> None:
@@ -250,19 +258,22 @@ def test_get_current_position() -> None:
     assert env.positions == [0, 1, 2]
 
 
-def test_cache_continuity() -> None:
+def test_cache_continuity(tmp_path: Path) -> None:
     """Verify no gaps in cache."""
+    script = tmp_path / "cont.koi"
+    script.write_text("#cmd a\n#cmd b\n#cmd c\n", encoding="utf-8")
+
     env = CacheTestEnv()
     runtime = Runtime()
     runtime.env_enter(env)
 
     runtime.enable_cache()
-    runtime.execute(io.StringIO("#cmd a\n#cmd b\n#cmd c\n"))
+    runtime.execute(script)
 
-    # Cache should be continuous
-    assert len(runtime._command_cache) == 3
+    unit = next(iter(runtime._units.values()))
+    assert len(unit.commands) == 3
     for i in range(3):
-        assert runtime._command_cache[i] is not None
+        assert unit.commands[i] is not None
 
 
 def test_position_without_cache_fails() -> None:
@@ -271,7 +282,7 @@ def test_position_without_cache_fails() -> None:
     runtime = Runtime()
     runtime.env_enter(env)
 
-    with pytest.raises(RuntimeError, match="Cache must be enabled"):
+    with pytest.raises(KoiCacheRequiredError):
         runtime.get_current_position()
 
 
@@ -281,7 +292,7 @@ def test_register_label_without_cache_fails() -> None:
     runtime = Runtime()
     runtime.env_enter(env)
 
-    with pytest.raises(RuntimeError, match="Cache must be enabled"):
+    with pytest.raises(KoiCacheRequiredError):
         runtime.register_label("test")
 
 
@@ -293,9 +304,7 @@ def test_jump_beyond_available_commands() -> None:
 
     runtime.enable_cache()
 
-    # Jump to position 10 should fail if there aren't enough commands
-    # The jump should try to fill cache but hit EOF and raise ValueError
-    with pytest.raises(ValueError, match="Position 10 not available"):
+    with pytest.raises(KoiPositionError, match="Position 10 not available"):
         runtime.execute(io.StringIO("#cmd a\n#cmd b\n#jump 10\n"))
 
 
@@ -338,8 +347,7 @@ def test_dynamic_cache_switching() -> None:
     # 6. cmd 4: cache off. fetch -> next_command. current_pos=0.
 
     assert env.executed == [1, 2, 3, 4]
-    # Internal check: when #disable was called, it cleared the cache.
-    assert len(runtime._command_cache) == 0
+    assert len(runtime._units) == 0
 
 
 def test_cache_disabled_by_default() -> None:
@@ -348,11 +356,7 @@ def test_cache_disabled_by_default() -> None:
     runtime = Runtime()
     runtime.env_enter(env)
 
-    # Execute without cache
     runtime.execute(io.StringIO("#cmd a\n#cmd b\n#cmd c\n"))
 
-    # Should execute normally
     assert env.executed_commands == ["cmd:a", "cmd:b", "cmd:c"]
-
-    # Cache should be empty
-    assert len(runtime._command_cache) == 0
+    assert len(runtime._units) == 0
