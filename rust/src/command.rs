@@ -6,21 +6,21 @@
 use pyo3::{
     exceptions::PyValueError,
     prelude::*,
-    types::{PyDict, PyList, PyTuple},
+    types::{PyBool, PyDict, PyList, PyTuple},
 };
 
 use koicore::command::{Command, CompositeValue, Parameter, Value};
 
 /// Convert Python objects to Rust Value types
 fn py_to_rs_value(obj: &Bound<'_, PyAny>) -> PyResult<Value> {
-    if let Ok(int_val) = obj.extract::<i64>() {
+    if obj.is_instance_of::<PyBool>() {
+        Ok(Value::Bool(obj.extract::<bool>()?))
+    } else if let Ok(int_val) = obj.extract::<i64>() {
         Ok(Value::Int(int_val))
     } else if let Ok(float_val) = obj.extract::<f64>() {
         Ok(Value::Float(float_val))
     } else if let Ok(string_val) = obj.extract::<String>() {
         Ok(Value::String(string_val))
-    } else if let Ok(bool_val) = obj.extract::<bool>() {
-        Ok(Value::Bool(bool_val))
     } else {
         Err(PyValueError::new_err(format!(
             "Unsupported type for Value conversion: {}",

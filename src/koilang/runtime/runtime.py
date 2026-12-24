@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextlib
+import io
 import os
 import threading
 from typing import (
@@ -50,6 +51,14 @@ LabelExtractor = Callable[[Command], Optional[str]]
 SourceInput = Union[StrPathLike, IO[str]]
 
 DEFAULT_MAX_CALL_DEPTH = 64
+
+
+class _NamedStringIO(io.StringIO):
+    """In-memory text stream carrying a custom display name for diagnostics."""
+
+    def __init__(self, text: str, name: str) -> None:
+        super().__init__(text)
+        self.name = name
 
 
 class Runtime:
@@ -151,6 +160,23 @@ class Runtime:
                 is_outer_end = self._lifecycle_depth == 0
                 if is_outer_end:
                     self._notify_lifecycle("@end")
+
+    def execute_str(
+        self,
+        text: str,
+        *,
+        name: str = "<string>",
+        position: Optional[int] = None,
+        label: Optional[str] = None,
+        find_label: Optional[LabelExtractor] = None,
+    ) -> None:
+        """Execute KoiLang content directly from a string without manually wrapping StringIO."""
+        self.execute(
+            _NamedStringIO(text, name),
+            position=position,
+            label=label,
+            find_label=find_label,
+        )
 
     def execute(
         self,
@@ -297,7 +323,12 @@ class Runtime:
         return Writer(target, config)
 
     def _notify_lifecycle(self, name: str, env: Any = None) -> None:
-        envs = self.env_stack if env is None else [env]
+        if env is not None:
+            envs = [env]
+        elif name == "@end":
+            envs = list(reversed(self.env_stack))
+        else:
+            envs = list(self.env_stack)
         for e in envs:
             method_name = self._get_method_name(name)
             if hasattr(e, method_name):
