@@ -17,7 +17,7 @@ from typing import (
     Union,
 )
 
-from ..core import Command, Parser
+from ..core import AstCommand, Command, Parser
 from ..model import ParserConfig, WriterConfig
 from ..types import StrPathLike
 from .context import wrap_handler
@@ -82,6 +82,7 @@ class Runtime:
         self.middleware: List[Middleware] = middleware or []
         self.parser_config: Optional[ParserConfig] = config
         self._current_command: Optional[Command] = None
+        self._current_ast: Optional[AstCommand] = None
 
         self._resolver: SourceResolver = resolver if resolver is not None else FileSourceResolver()
         self._label_extractor: Optional[LabelExtractor] = label_extractor
@@ -220,6 +221,7 @@ class Runtime:
                     frame = self._call_stack.pop()
                     self._cleanup_unit_if_unused(frame.unit_id)
                 self._current_command = None
+                self._current_ast = None
 
     def _trampoline_loop(self) -> None:
         while self._call_stack:
@@ -228,17 +230,17 @@ class Runtime:
 
             if self._cache_enabled and top_frame.next_pos < len(unit.commands):
                 exec_pos = top_frame.next_pos
-                cmd = unit.commands[exec_pos]
+                ast = unit.commands[exec_pos]
             elif unit.parser is not None:
-                cmd = unit.parser.next_command()
-                if cmd is None:
+                ast = unit.parser.next_ast()
+                if ast is None:
                     unit.eof_reached = True
                     unit.parser = None
                     popped = self._call_stack.pop()
                     self._cleanup_unit_if_unused(popped.unit_id)
                     continue
                 if self._cache_enabled:
-                    unit.commands.append(cmd)
+                    unit.commands.append(ast)
                     exec_pos = len(unit.commands) - 1
                 else:
                     exec_pos = top_frame.next_pos
@@ -249,6 +251,9 @@ class Runtime:
 
             top_frame.current_pos = exec_pos
             top_frame.next_pos = exec_pos + 1
+            top_frame.current_location = ast.location
+            self._current_ast = ast
+            cmd = ast.command
 
             try:
                 self._dispatch(cmd)
@@ -414,12 +419,12 @@ class Runtime:
             if unit.parser is None:
                 unit.eof_reached = True
                 break
-            cmd = unit.parser.next_command()
-            if cmd is None:
+            ast = unit.parser.next_ast()
+            if ast is None:
                 unit.eof_reached = True
                 unit.parser = None
                 break
-            unit.commands.append(cmd)
+            unit.commands.append(ast)
 
     def _resolve_entry_on_unit(
         self,
@@ -469,22 +474,22 @@ class Runtime:
                 while unit.labels_scanned_up_to < len(unit.commands):
                     idx = unit.labels_scanned_up_to
                     unit.labels_scanned_up_to += 1
-                    found = extractor(unit.commands[idx])
+                    found = extractor(unit.commands[idx].command)
                     if found:
                         unit.labels.setdefault(found, idx)
                         if found == target_label:
                             return idx
 
                 while unit.parser is not None:
-                    cmd = unit.parser.next_command()
-                    if cmd is None:
+                    ast = unit.parser.next_ast()
+                    if ast is None:
                         unit.eof_reached = True
                         unit.parser = None
                         break
                     idx = len(unit.commands)
-                    unit.commands.append(cmd)
+                    unit.commands.append(ast)
                     unit.labels_scanned_up_to = idx + 1
-                    found = extractor(cmd)
+                    found = extractor(ast.command)
                     if found:
                         unit.labels.setdefault(found, idx)
                         if found == target_label:
@@ -660,6 +665,10 @@ class Runtime:
             raise KoiRuntimeError("No active command execution", runtime=self)
         return pos
 
+    def current_ast(self) -> Optional[AstCommand]:
+        """Return the currently executing spanned AstCommand, if available."""
+        return self._current_ast
+
     def call_stack(self) -> List[CallFrameInfo]:
         """Return a read-only snapshot of the current script call stack."""
         result: List[CallFrameInfo] = []
@@ -674,6 +683,7 @@ class Runtime:
                         source_id=logical_id,
                         display_name=unit.display_name,
                         position=frame.current_pos,
+                        location=frame.current_location,
                     )
                 )
         return result
@@ -768,21 +778,22 @@ class Runtime:
 
         while True:
             if pos < len(unit.commands):
-                cmd = unit.commands[pos]
+                cmd = unit.commands[pos].command
             else:
                 if unit.parser is None:
                     unit.eof_reached = True
                     raise KoiRuntimeError(
                         "Jump target not found before end of input", runtime=self
                     )
-                cmd = unit.parser.next_command()
-                if cmd is None:
+                ast = unit.parser.next_ast()
+                if ast is None:
                     unit.eof_reached = True
                     unit.parser = None
                     raise KoiRuntimeError(
                         "Jump target not found before end of input", runtime=self
                     )
-                unit.commands.append(cmd)
+                unit.commands.append(ast)
+                cmd = ast.command
 
             if strategy(cmd, pos):
                 target_pos = pos + offset
@@ -815,17 +826,18 @@ class Runtime:
 
         while True:
             if pos < len(unit.commands):
-                cmd = unit.commands[pos]
+                cmd = unit.commands[pos].command
             else:
                 if unit.parser is None:
                     unit.eof_reached = True
                     return
-                cmd = unit.parser.next_command()
-                if cmd is None:
+                ast = unit.parser.next_ast()
+                if ast is None:
                     unit.eof_reached = True
                     unit.parser = None
                     return
-                unit.commands.append(cmd)
+                unit.commands.append(ast)
+                cmd = ast.command
 
             if strategy(cmd, pos):
                 return

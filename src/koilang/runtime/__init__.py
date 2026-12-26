@@ -1,6 +1,7 @@
 from .context import (
     call,
     call_stack,
+    current_ast,
     current_command,
     current_position,
     current_runtime,
@@ -57,6 +58,7 @@ __all__ = [
     "KoiLabelNotFoundError",
     "KoiCacheRequiredError",
     "KoiPositionError",
+    "current_ast",
     "current_command",
     "current_runtime",
     "current_source",

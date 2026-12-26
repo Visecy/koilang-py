@@ -1,18 +1,16 @@
-//! Python bindings for KoiLang parser module
-//!
-//! This module provides Python bindings for the koicore parser functionality,
-//! allowing Python code to parse KoiLang files and handle parsing operations.
+//! Python bindings for KoiLang parser module.
 
 use pyo3::exceptions::PyValueError;
 use pyo3::PyClassGuard;
 use pyo3::{prelude::*, types::PyString};
 use std::io;
 
+use crate::ast::PyAstCommand;
 use crate::command::PyCommand;
 use crate::error::raise_parser_err;
 use crate::io::PyIoWrapper;
 use crate::traceback::add_traceback;
-use koicore::parser::{ErrorInfo, FileInputSource, Parser, ParserConfig, TextInputSource};
+use koicore::parser::{FileInputSource, ParseError, ParseErrorKind, Parser, ParserConfig, TextInputSource};
 
 enum InputSource {
     File(FileInputSource),
@@ -35,23 +33,14 @@ impl TextInputSource for InputSource {
     }
 }
 
-/// Configuration structure for parser behavior
-///
-/// This structure holds all configuration options that control how the parser
-/// processes KoiLang files and generates commands.
+/// Configuration structure for parser behavior.
 #[derive(Debug, Default, Clone, FromPyObject)]
 pub struct PyParserConfig {
-    /// Minimum number of # symbols required to identify a command line (default: 1)
     pub command_threshold: Option<usize>,
-    /// Whether to skip processing annotation commands (default: false)
     pub skip_annotations: bool,
-    /// Whether to automatically convert numeric values to number commands (default: true)
     pub convert_number_command: bool,
-    /// Whether to skip adding Python traceback information to errors (default: false)
     pub skip_add_traceback: bool,
-    /// Whether to preserve empty lines in the output (default: false)
     pub preserve_empty_lines: bool,
-    /// Whether to preserve indentation in the output (default: false)
     pub preserve_indent: bool,
 }
 
@@ -82,14 +71,11 @@ impl TextInputSource for PyIoWrapper {
                         )
                     })?;
 
-                    let is_empty = line_str.is_empty();
-                    match is_empty {
+                    match line_str.is_empty() {
                         Ok(true) => return Ok(None),
-                        Err(pyerr) => {
-                            return Err(io::Error::new(io::ErrorKind::Other, pyerr));
-                        }
+                        Err(pyerr) => return Err(io::Error::other(pyerr)),
                         _ => {}
-                    };
+                    }
 
                     let rust_str = line_str
                         .to_str()
@@ -99,13 +85,11 @@ impl TextInputSource for PyIoWrapper {
                                 format!("Invalid UTF-8 in input: {}", e),
                             )
                         })?
-                        .to_string();
+                        .replace("\r\n", "\n");
 
                     Ok(Some(rust_str))
                 }
-                Err(pyerr) => {
-                    Err(io::Error::new(io::ErrorKind::Other, pyerr))
-                }
+                Err(pyerr) => Err(io::Error::other(pyerr)),
             }
         })
     }
@@ -123,52 +107,38 @@ impl TextInputSource for PyIoWrapper {
     }
 }
 
-/// Python binding for the KoiLang parser
-///
-/// This class provides a high-level interface for parsing KoiLang content
-/// from various input sources including files, file-like objects, and strings.
-/// It can be used iteratively to process commands one by one, or with a
-/// callback function to process all commands automatically.
+fn convert_parse_error(py: Python<'_>, skip_tb: bool, parse_error: Box<ParseError>) -> PyErr {
+    if matches!(parse_error.kind, ParseErrorKind::Io(_)) {
+        return raise_parser_err(parse_error);
+    }
+    let filename = parse_error.location.filename.clone();
+    let lineno = parse_error.location.start.line;
+    let mut exc = raise_parser_err(parse_error);
+    if !skip_tb {
+        exc = add_traceback(exc, py, &filename, "<koilang>", lineno);
+    }
+    exc
+}
+
+/// Python binding for the KoiLang parser.
 #[pyclass(name = "Parser", module = "koilang.core.parser")]
 pub struct PyParser {
-    /// Parser configuration options
     config: PyParserConfig,
-    /// Internal Rust parser instance
     inner: Parser<InputSource>,
 }
 
 #[pymethods]
 impl PyParser {
-    /// Create a new parser from various input sources
-    ///
-    /// Args:
-    ///     path_or_file: Input source, can be:
-    ///         - String containing KoiLang text
-    ///         - File path (str or PathLike)
-    ///         - File-like object with readline() method
-    ///     config: Optional parser configuration with keys:
-    ///         - command_threshold: int (default: 1) - minimum # for commands
-    ///         - skip_annotations: bool (default: false) - skip annotation processing
-    ///         - convert_number_command: bool (default: true) - auto-convert numbers
-    ///         - skip_add_traceback: bool (default: false) - skip Python traceback
-    ///
-    /// Returns:
-    ///     New Parser instance
-    ///
-    /// Raises:
-    ///     ValueError: If input cannot be opened or read
-    ///     AttributeError: If file-like object lacks required methods
     #[new]
     #[pyo3(signature = (path_or_file, /, config = None))]
     pub fn new(path_or_file: Bound<'_, PyAny>, config: Option<PyParserConfig>) -> PyResult<Self> {
         let config = config.unwrap_or_default();
 
-        if let Ok(text) = path_or_file.extract::<String>() {
-            let string_source = FileInputSource::new(text)?;
-            let input = InputSource::File(string_source);
-            let parser = Parser::new(input, config.clone().into());
+        if let Ok(path_str) = path_or_file.extract::<String>() {
+            let file_source = FileInputSource::new(path_str)?;
+            let parser = Parser::new(InputSource::File(file_source), config.clone().into());
             return Ok(Self {
-                config: config,
+                config,
                 inner: parser,
             });
         }
@@ -177,10 +147,9 @@ impl PyParser {
             let path_str: String = path_obj.call0()?.extract()?;
             match FileInputSource::new(path_str) {
                 Ok(file_source) => {
-                    let input = InputSource::File(file_source);
-                    let parser = Parser::new(input, config.clone().into());
+                    let parser = Parser::new(InputSource::File(file_source), config.clone().into());
                     return Ok(Self {
-                        config: config,
+                        config,
                         inner: parser,
                     });
                 }
@@ -192,61 +161,45 @@ impl PyParser {
                 }
             }
         }
+
         let py_io_wrapper = PyIoWrapper::new(path_or_file)?;
-        let input = InputSource::PyIo(py_io_wrapper);
-        let parser = Parser::new(input, config.clone().into());
+        let parser = Parser::new(InputSource::PyIo(py_io_wrapper), config.clone().into());
         Ok(Self {
-            config: config,
+            config,
             inner: parser,
         })
     }
 
-    /// Get the next command from the input
-    ///
-    /// Returns:
-    ///     Command object if a command is found
-    ///     None if end of input is reached
-    ///
-    /// Raises:
-    ///     KoiParseError: If parsing fails (syntax errors, unexpected input, etc.)
-    ///     IOError: If there are input/output errors
+    /// Parse and return the next spanned `AstCommand` (with exact spans and line/col), or `None` at EOF.
+    pub fn next_ast(&mut self, py: Python<'_>) -> PyResult<Option<PyAstCommand>> {
+        match self.inner.next_ast() {
+            Ok(Some(ast)) => Ok(Some(PyAstCommand::from(ast))),
+            Ok(None) => Ok(None),
+            Err(parse_error) => Err(convert_parse_error(
+                py,
+                self.config.skip_add_traceback,
+                parse_error,
+            )),
+        }
+    }
+
+    /// Parse and return the next span-free `Command`, or `None` at EOF.
     pub fn next_command(&mut self, py: Python<'_>) -> PyResult<Option<PyCommand>> {
         match self.inner.next_command() {
             Ok(Some(command)) => Ok(Some(PyCommand::from(command))),
             Ok(None) => Ok(None),
-            Err(parse_error) => {
-                if let ErrorInfo::IoError { error } = parse_error.error_info {
-                    return Err(error.into());
-                }
-
-                let err_source = parse_error.source.clone();
-                let mut exc = raise_parser_err(parse_error);
-                if let Some(source) = err_source {
-                    if !self.config.skip_add_traceback {
-                        exc = add_traceback(exc, py, &source.filename, "<koilang>", source.lineno);
-                    }
-                }
-                Err(exc)
-            }
+            Err(parse_error) => Err(convert_parse_error(
+                py,
+                self.config.skip_add_traceback,
+                parse_error,
+            )),
         }
     }
 
-    /// Get an iterator over the parser commands
-    ///
-    /// Returns:
-    ///     Self - the parser itself for iteration
     pub fn __iter__(slf: PyClassGuard<'_, Self>) -> PyClassGuard<'_, Self> {
         slf
     }
 
-    /// Get the next command from the parser (for iteration)
-    ///
-    /// Returns:
-    ///     Command object if a command is found
-    ///
-    /// Raises:
-    ///     StopIteration: If end of input is reached
-    ///     KoiParseError: If parsing fails
     pub fn __next__(&mut self, py: Python<'_>) -> PyResult<PyCommand> {
         match self.next_command(py)? {
             Some(command) => Ok(command),
@@ -254,63 +207,27 @@ impl PyParser {
         }
     }
 
-    /// Process all commands using a callback function
-    ///
-    /// This method provides an efficient way to process all commands in the input
-    /// without manually handling iteration and error checking.
-    ///
-    /// Args:
-    ///     callback: Python callable that takes a Command and returns bool
-    ///               Return True to continue processing, False to stop early
-    ///     py: Python interpreter instance
-    ///
-    /// Returns:
-    ///     True if processing reached end of input, False if stopped by callback
-    ///
-    /// Raises:
-    ///     ValueError: If callback is not callable
-    ///     KoiParseError: If parsing fails during processing
-    ///     Exception: If callback raises an exception
     pub fn process_with(&mut self, py: Python<'_>, callback: Bound<'_, PyAny>) -> PyResult<bool> {
-        let parser = &mut self.inner;
-
-        // Check if callback is callable
         if !callback.is_callable() {
             return Err(PyValueError::new_err("Callback must be callable"));
         }
 
         loop {
-            match parser.next_command() {
+            match self.inner.next_command() {
                 Ok(Some(command)) => {
-                    let py_command = PyCommand::from(command);
-
-                    // Call the Python callback with the command
-                    let result = callback.call1((py_command,))?;
-
-                    // Check if callback returned False (to stop processing)
+                    let result = callback.call1((PyCommand::from(command),))?;
                     let should_continue: bool = result.extract()?;
                     if !should_continue {
-                        return Ok(false); // Processing stopped by callback
+                        return Ok(false);
                     }
                 }
-                Ok(None) => {
-                    return Ok(true); // Reached end of input
-                }
+                Ok(None) => return Ok(true),
                 Err(parse_error) => {
-                    let err_source = parse_error.source.clone();
-                    let mut exc = raise_parser_err(parse_error);
-                    if let Some(source) = err_source {
-                        if !self.config.skip_add_traceback {
-                            exc = add_traceback(
-                                exc,
-                                py,
-                                &source.filename,
-                                "<koilang>",
-                                source.lineno,
-                            );
-                        }
-                    }
-                    return Err(exc);
+                    return Err(convert_parse_error(
+                        py,
+                        self.config.skip_add_traceback,
+                        parse_error,
+                    ));
                 }
             }
         }

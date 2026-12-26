@@ -4,7 +4,7 @@ import os
 from dataclasses import dataclass, field
 from typing import IO, Dict, List, Literal, Optional, Protocol, Union
 
-from ..core import Command, Parser
+from ..core import AstCommand, Parser, SourceLocation
 from ..types import StrPathLike
 
 
@@ -66,8 +66,11 @@ class CallFrameInfo:
     source_id: SourceId
     display_name: str
     position: Optional[int]
+    location: Optional[SourceLocation] = None
 
     def __str__(self) -> str:
+        if self.location is not None:
+            return f"{self.display_name}:{self.location.lineno}:{self.location.column}"
         if self.position is not None:
             return f"{self.display_name}@{self.position}"
         return self.display_name
@@ -121,7 +124,7 @@ class _ScriptUnit:
     resolved_id: Optional[SourceId]
     display_name: str
     parser: Optional[Parser]
-    commands: List[Command] = field(default_factory=list)
+    commands: List[AstCommand] = field(default_factory=list)
     labels: Dict[str, int] = field(default_factory=dict)
     labels_scanned_up_to: int = 0
     eof_reached: bool = False
@@ -133,3 +136,4 @@ class _CallFrame:
     unit_id: SourceId
     next_pos: int = 0
     current_pos: Optional[int] = None
+    current_location: Optional[SourceLocation] = None

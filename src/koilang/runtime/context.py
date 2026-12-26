@@ -1,7 +1,7 @@
 from contextvars import Context, ContextVar, copy_context
 from typing import IO, TYPE_CHECKING, Any, Callable, List, NoReturn, Optional, Union
 
-from ..core import Command
+from ..core import AstCommand, Command
 from ..types import StrPathLike
 from .source import CallFrameInfo, SourceId
 
@@ -52,6 +52,11 @@ def disable_cache() -> None:
 def invalidate_source(source_id: SourceId) -> None:
     """Invalidate a cached source in the current runtime."""
     current_runtime().invalidate_source(source_id)
+
+
+def current_ast() -> Optional[AstCommand]:
+    """Return the currently executing spanned AstCommand, if available."""
+    return current_runtime().current_ast()
 
 
 def current_source() -> Optional[SourceId]:

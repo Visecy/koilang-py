@@ -220,8 +220,8 @@ def test_multiple_label_probe(tmp_path: Path) -> None:
 
     l2_pos = unit.labels["L2"]
     assert unit.commands[l2_pos].name == "label"
-    assert unit.commands[l2_pos].args[0] == "L2"
+    assert unit.commands[l2_pos].command.args[0] == "L2"
 
     l3_pos = unit.labels["L3"]
     assert unit.commands[l3_pos].name == "label"
-    assert unit.commands[l3_pos].args[0] == "L3"
+    assert unit.commands[l3_pos].command.args[0] == "L3"
