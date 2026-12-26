@@ -23,11 +23,12 @@ pub fn add_traceback(
         Ok(funcname) => funcname,
         Err(_) => return PyErr::new::<pyo3::exceptions::PyValueError, _>("Invalid funcname"),
     };
+    let lineno_c = lineno.min(std::ffi::c_int::MAX as usize) as std::ffi::c_int;
     unsafe {
         let code = ffi::PyCode_NewEmpty(
             filename.as_ptr(),
             funcname.as_ptr(),
-            lineno as std::ffi::c_int,
+            lineno_c,
         );
         if code.is_null() {
             return PyErr::fetch(py);

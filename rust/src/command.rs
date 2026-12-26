@@ -94,7 +94,7 @@ fn rs_composite_value_to_py<'py>(
         CompositeValue::Dict(items) => {
             let py_dict = PyDict::new(py);
             for (k, v) in items {
-                py_dict.set_item(k, rs_value_to_py(v, py)?).unwrap();
+                py_dict.set_item(k, rs_value_to_py(v, py)?)?;
             }
             Ok(py_dict.into_any())
         }
@@ -275,9 +275,7 @@ impl PyCommand {
         let kwargs_dict = PyDict::new(py);
         for param in &self.inner.params {
             if let Parameter::Composite(name, value) = param {
-                kwargs_dict
-                    .set_item(name, rs_composite_value_to_py(value, py)?)
-                    .unwrap();
+                kwargs_dict.set_item(name, rs_composite_value_to_py(value, py)?)?;
             }
         }
         Ok(kwargs_dict)
