@@ -9,5 +9,5 @@ name = "core"
 crate-type = ["cdylib"]
 
 [dependencies]
-koicore = { path = "../../koicore", version = "0.3.0" }
+koicore = "0.3.0"
 pyo3 = { version = "0.29.3", features = ["experimental-inspect"] }

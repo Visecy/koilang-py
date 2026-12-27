@@ -34,10 +34,14 @@ checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
 [[package]]
 name = "koiast"
 version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "119a5ea72e71c02106c6fd0c1c32323979f3053d593e8181afa58ac3e571b09f"
 
 [[package]]
 name = "koicore"
 version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "25a0bdb92e07d23bf3f13003553ce78ed4b113b9551e0bc9f6afd68f99fa16b3"
 dependencies = [
  "encoding_rs",
  "koiast",
