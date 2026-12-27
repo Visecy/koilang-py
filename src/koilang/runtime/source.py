@@ -2,9 +2,9 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass, field
-from typing import IO, Dict, List, Literal, Optional, Protocol, Union
+from typing import IO, Any, Dict, List, Literal, Optional, Protocol, Union
 
-from ..core import Command, Parser
+from ..core import AstCommand, Parser, SourceLocation
 from ..types import StrPathLike
 
 
@@ -60,14 +60,83 @@ class EntryPoint:
 
 
 @dataclass(frozen=True)
+class StepOutcome:
+    """Outcome of advancing a Runtime by a single step or running until yield."""
+
+    kind: Literal["stepped", "yielded", "finished"]
+    value: Any = None
+
+    @classmethod
+    def stepped(cls) -> StepOutcome:
+        return cls(kind="stepped")
+
+    @classmethod
+    def yielded(cls, value: Any = None) -> StepOutcome:
+        return cls(kind="yielded", value=value)
+
+    @classmethod
+    def finished(cls) -> StepOutcome:
+        return cls(kind="finished")
+
+    @property
+    def is_stepped(self) -> bool:
+        return self.kind == "stepped"
+
+    @property
+    def is_yielded(self) -> bool:
+        return self.kind == "yielded"
+
+    @property
+    def is_finished(self) -> bool:
+        return self.kind == "finished"
+
+
+@dataclass(frozen=True)
+class FrameSnapshot:
+    """Serializable snapshot of a single execution frame on the script call stack."""
+
+    source_id: str
+    next_pos: int
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {"source_id": self.source_id, "next_pos": self.next_pos}
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> FrameSnapshot:
+        return cls(
+            source_id=str(data["source_id"]),
+            next_pos=int(data["next_pos"]),
+        )
+
+
+@dataclass(frozen=True)
+class ExecutionSnapshot:
+    """Lightweight serializable snapshot of an active script call stack."""
+
+    frames: List[FrameSnapshot] = field(default_factory=list)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {"frames": [f.to_dict() for f in self.frames]}
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> ExecutionSnapshot:
+        return cls(
+            frames=[FrameSnapshot.from_dict(f) for f in data.get("frames", [])]
+        )
+
+
+@dataclass(frozen=True)
 class CallFrameInfo:
     """Read-only snapshot of an active execution frame for diagnostics."""
 
     source_id: SourceId
     display_name: str
     position: Optional[int]
+    location: Optional[SourceLocation] = None
 
     def __str__(self) -> str:
+        if self.location is not None:
+            return f"{self.display_name}:{self.location.lineno}:{self.location.column}"
         if self.position is not None:
             return f"{self.display_name}@{self.position}"
         return self.display_name
@@ -121,7 +190,7 @@ class _ScriptUnit:
     resolved_id: Optional[SourceId]
     display_name: str
     parser: Optional[Parser]
-    commands: List[Command] = field(default_factory=list)
+    commands: List[AstCommand] = field(default_factory=list)
     labels: Dict[str, int] = field(default_factory=dict)
     labels_scanned_up_to: int = 0
     eof_reached: bool = False
@@ -133,3 +202,4 @@ class _CallFrame:
     unit_id: SourceId
     next_pos: int = 0
     current_pos: Optional[int] = None
+    current_location: Optional[SourceLocation] = None

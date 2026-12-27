@@ -1,7 +1,7 @@
 from contextvars import Context, ContextVar, copy_context
 from typing import IO, TYPE_CHECKING, Any, Callable, List, NoReturn, Optional, Union
 
-from ..core import Command
+from ..core import AstCommand, Command
 from ..types import StrPathLike
 from .source import CallFrameInfo, SourceId
 
@@ -54,6 +54,11 @@ def invalidate_source(source_id: SourceId) -> None:
     current_runtime().invalidate_source(source_id)
 
 
+def current_ast() -> Optional[AstCommand]:
+    """Return the currently executing spanned AstCommand, if available."""
+    return current_runtime().current_ast()
+
+
 def current_source() -> Optional[SourceId]:
     """Return the logical SourceId of the currently executing frame."""
     return current_runtime().current_source()
@@ -104,6 +109,16 @@ def jump(
 def ret() -> NoReturn:
     """Return early from the current execution frame."""
     current_runtime().ret()
+
+
+def yield_execution(value: Any = None) -> NoReturn:
+    """Suspend script execution and yield `value` back to the caller."""
+    current_runtime().yield_execution(value)
+
+
+def take_resume_value() -> Any:
+    """Consume and return the value passed to `resume_with()` / `.send()`, or None."""
+    return current_runtime().take_resume_value()
 
 
 def jump_to_position(position: int) -> NoReturn:

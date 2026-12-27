@@ -1,5 +1,6 @@
 use pyo3::prelude::*;
 
+pub mod ast;
 pub mod command;
 pub mod error;
 pub mod io;
@@ -11,19 +12,16 @@ pub mod writer;
 #[pymodule]
 mod core {
     #[pymodule_export]
+    use super::ast::{PyAstCommand, PyLineCol, PySourceLocation, PySpan};
+
+    #[pymodule_export]
     use super::command::PyCommand;
 
     #[pymodule_export]
     use super::parser::PyParser;
 
     #[pymodule_export]
-    use super::traceback::{PyParserLineSource, PyTracebackEntry};
-
-    #[pymodule_export]
-    use super::error::{
-        KoiParserSyntaxError, KoiParserUnexpectedEofError, KoiParserUnexpectedInputError,
-        PyParseError,
-    };
+    use super::error::PyParseError;
 
     #[pymodule_export]
     use super::writer::{PyParamFormatSelector, PyWriter};

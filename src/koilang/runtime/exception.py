@@ -146,3 +146,11 @@ class ReturnSignal(_ControlFlowSignal):
 
     def __init__(self, *, runtime: Runtime) -> None:
         super().__init__(runtime=runtime)
+
+
+class YieldSignal(_ControlFlowSignal):
+    """Internal signal requesting suspending execution and handing `value` to the caller."""
+
+    def __init__(self, value: Any = None, *, runtime: Runtime) -> None:
+        self.value = value
+        super().__init__(runtime=runtime)

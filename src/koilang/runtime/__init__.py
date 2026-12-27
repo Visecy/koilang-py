@@ -1,6 +1,7 @@
 from .context import (
     call,
     call_stack,
+    current_ast,
     current_command,
     current_position,
     current_runtime,
@@ -19,6 +20,8 @@ from .context import (
     register_label,
     ret,
     scan_and_jump,
+    take_resume_value,
+    yield_execution,
 )
 from .exception import (
     KoiCacheRequiredError,
@@ -34,9 +37,12 @@ from .runtime import Middleware, Runtime
 from .source import (
     CallFrameInfo,
     EntryPoint,
+    ExecutionSnapshot,
     FileSourceResolver,
+    FrameSnapshot,
     SourceId,
     SourceResolver,
+    StepOutcome,
 )
 from .writer import Writer
 
@@ -48,6 +54,9 @@ __all__ = [
     "SourceId",
     "EntryPoint",
     "CallFrameInfo",
+    "StepOutcome",
+    "FrameSnapshot",
+    "ExecutionSnapshot",
     "SourceResolver",
     "FileSourceResolver",
     "KoiRuntimeError",
@@ -57,6 +66,7 @@ __all__ = [
     "KoiLabelNotFoundError",
     "KoiCacheRequiredError",
     "KoiPositionError",
+    "current_ast",
     "current_command",
     "current_runtime",
     "current_source",
@@ -72,6 +82,8 @@ __all__ = [
     "call",
     "jump",
     "ret",
+    "yield_execution",
+    "take_resume_value",
     "jump_to_position",
     "jump_to_label",
     "scan_and_jump",
