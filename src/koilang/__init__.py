@@ -8,10 +8,22 @@ from .core import (
     Span,
 )
 from .model import FormatterOptions, ParserConfig, WriterConfig
-from .runtime import ExecutionSnapshot, FrameSnapshot, Runtime, StepOutcome, Writer
+from .runtime import (
+    ExecutionSnapshot,
+    Finished,
+    FrameSnapshot,
+    Runtime,
+    StepOutcome,
+    Stepped,
+    Writer,
+    Yielded,
+)
 
 __all__ = [
     "Runtime",
+    "Stepped",
+    "Yielded",
+    "Finished",
     "StepOutcome",
     "FrameSnapshot",
     "ExecutionSnapshot",

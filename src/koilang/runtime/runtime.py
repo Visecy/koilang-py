@@ -41,16 +41,20 @@ from .exception import (
 )
 from .executor import Executor
 from .source import (
+    FINISHED,
+    STEPPED,
     CallFrameInfo,
-    EntryPoint,
     ExecutionSnapshot,
     FileSourceResolver,
+    Finished,
     FrameSnapshot,
-    SourceId,
     SourceResolver,
     StepOutcome,
+    Stepped,
+    Yielded,
     _CallFrame,
     _ScriptUnit,
+    _UnitKey,
 )
 from .writer import Writer
 
@@ -80,6 +84,8 @@ class _SuspendedGenerator:
     cmd: Command
     ast: Optional[AstCommand]
 
+
+inspect.unwrap
 
 def _unwrap_partial(fn: Any) -> Any:
     while isinstance(fn, functools.partial):
@@ -149,7 +155,7 @@ class Runtime:
         self._cache_enabled: bool = cache_enabled
         self._next_anon_id: int = 1
 
-        self._units: Dict[SourceId, _ScriptUnit] = {}
+        self._units: Dict[_UnitKey, _ScriptUnit] = {}
         self._call_stack: List[_CallFrame] = []
 
         self._execution_notify_lock = threading.Lock()
@@ -311,7 +317,7 @@ class Runtime:
     def _clear_execution_state(self) -> None:
         while self._call_stack:
             frame = self._call_stack.pop()
-            self._cleanup_unit_if_unused(frame.unit_id)
+            self._cleanup_unit_if_unused(frame.unit_key)
         self._current_command = None
         self._current_ast = None
         self._suspended = False
@@ -388,7 +394,7 @@ class Runtime:
         """Advance the frame stack to the next AstCommand, popping EOF frames automatically."""
         while self._call_stack:
             top_frame = self._call_stack[-1]
-            unit = self._units[top_frame.unit_id]
+            unit = self._units[top_frame.unit_key]
 
             if self._cache_enabled and top_frame.next_pos < len(unit.commands):
                 exec_pos = top_frame.next_pos
@@ -399,7 +405,7 @@ class Runtime:
                     unit.eof_reached = True
                     unit.parser = None
                     popped = self._call_stack.pop()
-                    self._cleanup_unit_if_unused(popped.unit_id)
+                    self._cleanup_unit_if_unused(popped.unit_key)
                     continue
                 if self._cache_enabled:
                     unit.commands.append(ast)
@@ -408,7 +414,7 @@ class Runtime:
                     exec_pos = top_frame.next_pos
             else:
                 popped = self._call_stack.pop()
-                self._cleanup_unit_if_unused(popped.unit_id)
+                self._cleanup_unit_if_unused(popped.unit_key)
                 continue
 
             top_frame.current_pos = exec_pos
@@ -429,12 +435,13 @@ class Runtime:
 
         if isinstance(sig, YieldSignal):
             self._suspended = True
-            return StepOutcome.yielded(sig.value)
+            return Yielded(sig.value)
 
         if isinstance(sig, JumpSignal):
-            target_unit_id, target_pos = self._resolve_target_and_entry(
+            target_unit_key, target_pos = self._resolve_target_and_entry(
                 sig.target,
-                sig.entry,
+                position=sig.position,
+                label=sig.label,
                 find_label=sig.find_label,
                 allow_eof_pos=sig.allow_eof_pos,
             )
@@ -442,15 +449,15 @@ class Runtime:
                 self._call_stack[-1].next_pos = target_pos
             else:
                 old_frame = self._call_stack.pop()
-                self._cleanup_unit_if_unused(old_frame.unit_id)
+                self._cleanup_unit_if_unused(old_frame.unit_key)
                 self._call_stack.append(
                     _CallFrame(
-                        unit_id=target_unit_id,
+                        unit_key=target_unit_key,
                         next_pos=target_pos,
                         current_pos=None,
                     )
                 )
-            return StepOutcome.stepped()
+            return STEPPED
 
         if isinstance(sig, CallSignal):
             if (
@@ -462,24 +469,25 @@ class Runtime:
                     runtime=self,
                     call_stack=self.call_stack(),
                 )
-            target_unit_id, target_pos = self._resolve_target_and_entry(
+            target_unit_key, target_pos = self._resolve_target_and_entry(
                 sig.target,
-                sig.entry,
+                position=sig.position,
+                label=sig.label,
                 find_label=sig.find_label,
             )
             self._call_stack.append(
                 _CallFrame(
-                    unit_id=target_unit_id,
+                    unit_key=target_unit_key,
                     next_pos=target_pos,
                     current_pos=None,
                 )
             )
-            return StepOutcome.stepped()
+            return STEPPED
 
         if isinstance(sig, ReturnSignal):
             old_frame = self._call_stack.pop()
-            self._cleanup_unit_if_unused(old_frame.unit_id)
-            return StepOutcome.stepped()
+            self._cleanup_unit_if_unused(old_frame.unit_key)
+            return STEPPED
 
         raise KoiRuntimeError(
             f"Unsupported control flow signal: {type(sig).__name__}",
@@ -500,7 +508,7 @@ class Runtime:
             yielded = sg.gen.send(send_value)
         except StopIteration:
             self._suspended_gen = None
-            return StepOutcome.stepped()
+            return STEPPED
         except _ControlFlowSignal as sig:
             self._suspended_gen = None
             return self._apply_control_flow(sig)
@@ -510,7 +518,7 @@ class Runtime:
         else:
             self._suspended_gen = sg
             self._suspended = True
-            return StepOutcome.yielded(yielded)
+            return Yielded(yielded)
         finally:
             self._current_command = prev_cmd
             self._current_ast = prev_ast
@@ -530,7 +538,7 @@ class Runtime:
             yielded = await sg.gen.asend(send_value)
         except StopAsyncIteration:
             self._suspended_gen = None
-            return StepOutcome.stepped()
+            return STEPPED
         except _ControlFlowSignal as sig:
             self._suspended_gen = None
             return self._apply_control_flow(sig)
@@ -540,7 +548,7 @@ class Runtime:
         else:
             self._suspended_gen = sg
             self._suspended = True
-            return StepOutcome.yielded(yielded)
+            return Yielded(yielded)
         finally:
             self._current_command = prev_cmd
             self._current_ast = prev_ast
@@ -588,12 +596,11 @@ class Runtime:
                 call_stack=self.call_stack(),
             )
 
-        entry = self._make_entry(position=position, label=label)
-        unit_id, start_pos = self._resolve_target_and_entry(
-            source, entry, find_label=find_label
+        unit_key, start_pos = self._resolve_target_and_entry(
+            source, position=position, label=label, find_label=find_label
         )
         self._call_stack.append(
-            _CallFrame(unit_id=unit_id, next_pos=start_pos, current_pos=None)
+            _CallFrame(unit_key=unit_key, next_pos=start_pos, current_pos=None)
         )
         self._session_active = True
         self._suspended = False
@@ -627,7 +634,7 @@ class Runtime:
     def step(self) -> StepOutcome:
         """Advance an active script by one command (or one generator yield) synchronously."""
         if not self._session_active and not self._call_stack:
-            return StepOutcome.finished()
+            return FINISHED
 
         self._suspended = False
 
@@ -645,7 +652,7 @@ class Runtime:
             ast = self._fetch_next_ast()
             if ast is None:
                 self._finish_session()
-                return StepOutcome.finished()
+                return FINISHED
 
             cmd = ast.command
             try:
@@ -657,24 +664,24 @@ class Runtime:
                 sg = _SuspendedGenerator(gen=res, is_async=False, cmd=cmd, ast=ast)
                 return self._drive_sync_generator(sg, None)
 
-            return StepOutcome.stepped()
+            return STEPPED
         except Exception as err:
             self._attach_error_stack(err)
             self._finish_session()
             raise
 
-    def run_until_yield(self) -> StepOutcome:
+    def run_until_yield(self) -> Union[Yielded, Finished]:
         """Step synchronously until execution yields or finishes."""
         while True:
             outcome = self.step()
-            if not outcome.is_stepped:
+            if not isinstance(outcome, Stepped):
                 return outcome
 
-    def resume(self) -> StepOutcome:
+    def resume(self) -> Union[Yielded, Finished]:
         """Resume a suspended synchronous execution until the next yield or finish."""
         return self.run_until_yield()
 
-    def resume_with(self, value: Any) -> StepOutcome:
+    def resume_with(self, value: Any) -> Union[Yielded, Finished]:
         """Send `value` into a suspended generator or resume slot and continue synchronously."""
         self._resume_value = value
         return self.run_until_yield()
@@ -699,9 +706,9 @@ class Runtime:
             while True:
                 outcome = self.step()
                 sent = yield outcome
-                if outcome.is_finished:
+                if isinstance(outcome, Finished):
                     break
-                if outcome.is_yielded:
+                if isinstance(outcome, Yielded):
                     self._resume_value = sent
         finally:
             if self.is_running:
@@ -737,7 +744,7 @@ class Runtime:
         try:
             while True:
                 outcome = self.run_until_yield()
-                if outcome.is_finished:
+                if isinstance(outcome, Finished):
                     break
                 sent = yield outcome.value
                 self._resume_value = sent
@@ -780,12 +787,11 @@ class Runtime:
                 call_stack=self.call_stack(),
             )
 
-        entry = self._make_entry(position=position, label=label)
-        unit_id, start_pos = self._resolve_target_and_entry(
-            source, entry, find_label=find_label
+        unit_key, start_pos = self._resolve_target_and_entry(
+            source, position=position, label=label, find_label=find_label
         )
         self._call_stack.append(
-            _CallFrame(unit_id=unit_id, next_pos=start_pos, current_pos=None)
+            _CallFrame(unit_key=unit_key, next_pos=start_pos, current_pos=None)
         )
         self._session_active = True
         self._suspended = False
@@ -823,7 +829,7 @@ class Runtime:
         and `async def` generators as well as sync and async middlewares.
         """
         if not self._session_active and not self._call_stack:
-            return StepOutcome.finished()
+            return FINISHED
 
         self._suspended = False
 
@@ -838,7 +844,7 @@ class Runtime:
             ast = self._fetch_next_ast()
             if ast is None:
                 await self._finish_session_async()
-                return StepOutcome.finished()
+                return FINISHED
 
             cmd = ast.command
             try:
@@ -853,24 +859,24 @@ class Runtime:
                 sg = _SuspendedGenerator(gen=res, is_async=False, cmd=cmd, ast=ast)
                 return self._drive_sync_generator(sg, None)
 
-            return StepOutcome.stepped()
+            return STEPPED
         except Exception as err:
             self._attach_error_stack(err)
             await self._finish_session_async()
             raise
 
-    async def run_until_yield_async(self) -> StepOutcome:
+    async def run_until_yield_async(self) -> Union[Yielded, Finished]:
         """Step asynchronously until execution yields or finishes."""
         while True:
             outcome = await self.step_async()
-            if not outcome.is_stepped:
+            if not isinstance(outcome, Stepped):
                 return outcome
 
-    async def resume_async(self) -> StepOutcome:
+    async def resume_async(self) -> Union[Yielded, Finished]:
         """Resume a suspended asynchronous execution until the next yield or finish."""
         return await self.run_until_yield_async()
 
-    async def resume_with_async(self, value: Any) -> StepOutcome:
+    async def resume_with_async(self, value: Any) -> Union[Yielded, Finished]:
         """Send `value` into a suspended generator or resume slot and continue asynchronously."""
         self._resume_value = value
         return await self.run_until_yield_async()
@@ -897,9 +903,9 @@ class Runtime:
             while True:
                 outcome = await self.step_async()
                 sent = yield outcome
-                if outcome.is_finished:
+                if isinstance(outcome, Finished):
                     break
-                if outcome.is_yielded:
+                if isinstance(outcome, Yielded):
                     self._resume_value = sent
         finally:
             if self.is_running:
@@ -937,7 +943,7 @@ class Runtime:
         try:
             while True:
                 outcome = await self.run_until_yield_async()
-                if outcome.is_finished:
+                if isinstance(outcome, Finished):
                     break
                 sent = yield outcome.value
                 self._resume_value = sent
@@ -982,14 +988,12 @@ class Runtime:
         frames: List[FrameSnapshot] = []
         last_idx = len(self._call_stack) - 1
         for idx, frame in enumerate(self._call_stack):
-            unit = self._units.get(frame.unit_id)
+            unit = self._units.get(frame.unit_key)
             if unit is None:
                 raise KoiRuntimeError(
                     "Active script unit missing during snapshot", runtime=self
                 )
-            logical_id = unit.resolved_id if unit.resolved_id is not None else unit.id
-            source_str = logical_id.as_str()
-            if source_str is None:
+            if unit.source_id is None:
                 raise KoiRuntimeError(
                     f"Cannot snapshot execution containing anonymous source '{unit.display_name}'",
                     runtime=self,
@@ -999,7 +1003,7 @@ class Runtime:
                 pos = frame.current_pos
             else:
                 pos = frame.next_pos
-            frames.append(FrameSnapshot(source_id=source_str, next_pos=pos))
+            frames.append(FrameSnapshot(source_id=unit.source_id, next_pos=pos))
 
         return ExecutionSnapshot(frames=frames)
 
@@ -1013,23 +1017,19 @@ class Runtime:
 
         restored: List[_CallFrame] = []
         for frame_snap in snapshot.frames:
-            entry = (
-                EntryPoint.start()
-                if frame_snap.next_pos == 0
-                else EntryPoint.at_position(frame_snap.next_pos)
-            )
+            pos_arg = None if frame_snap.next_pos == 0 else frame_snap.next_pos
             try:
-                unit_id, pos = self._resolve_target_and_entry(
+                unit_key, pos = self._resolve_target_and_entry(
                     frame_snap.source_id,
-                    entry,
+                    position=pos_arg,
                     allow_eof_pos=True,
                 )
             except Exception:
                 for rf in restored:
-                    self._cleanup_unit_if_unused(rf.unit_id)
+                    self._cleanup_unit_if_unused(rf.unit_key)
                 raise
             restored.append(
-                _CallFrame(unit_id=unit_id, next_pos=pos, current_pos=None)
+                _CallFrame(unit_key=unit_key, next_pos=pos, current_pos=None)
             )
         return restored
 
@@ -1099,7 +1099,7 @@ class Runtime:
         """Execute KoiLang content synchronously until completion."""
         self.start(source, position=position, label=label, find_label=find_label)
         outcome = self.run_until_yield()
-        if outcome.is_yielded:
+        if isinstance(outcome, Yielded):
             stack = self.call_stack()
             self.abort()
             raise KoiRuntimeError(
@@ -1138,7 +1138,7 @@ class Runtime:
             source, position=position, label=label, find_label=find_label
         )
         outcome = await self.run_until_yield_async()
-        if outcome.is_yielded:
+        if isinstance(outcome, Yielded):
             stack = self.call_stack()
             await self.abort_async()
             raise KoiRuntimeError(
@@ -1364,31 +1364,26 @@ class Runtime:
 
     # --- Internal source / unit management ---
 
-    def _alloc_anonymous_id(self) -> SourceId:
+    def _alloc_anonymous_key(self) -> int:
         ident = self._next_anon_id
         self._next_anon_id += 1
-        return SourceId.anonymous(ident)
+        return ident
 
-    def _cleanup_unit_if_unused(self, unit_id: SourceId) -> None:
-        if any(f.unit_id == unit_id for f in self._call_stack):
+    def _cleanup_unit_if_unused(self, unit_key: _UnitKey) -> None:
+        if any(f.unit_key == unit_key for f in self._call_stack):
             return
-        unit = self._units.get(unit_id)
+        unit = self._units.get(unit_key)
         if unit is not None and not unit.persistent:
-            del self._units[unit_id]
+            del self._units[unit_key]
 
     @staticmethod
-    def _make_entry(
+    def _validate_entry(
         *,
         position: Optional[int] = None,
         label: Optional[str] = None,
-    ) -> EntryPoint:
+    ) -> None:
         if position is not None and label is not None:
             raise ValueError("Cannot specify both 'position' and 'label'")
-        if position is not None:
-            return EntryPoint.at_position(position)
-        if label is not None:
-            return EntryPoint.at_label(label)
-        return EntryPoint.start()
 
     def _fill_unit_cache_to(self, unit: _ScriptUnit, target_pos: int) -> None:
         while len(unit.commands) <= target_pos:
@@ -1405,87 +1400,87 @@ class Runtime:
     def _resolve_entry_on_unit(
         self,
         unit: _ScriptUnit,
-        entry: EntryPoint,
         *,
+        position: Optional[int] = None,
+        label: Optional[str] = None,
         find_label: Optional[LabelExtractor] = None,
         allow_eof_pos: bool = False,
     ) -> int:
-        if entry.kind == "start":
+        self._validate_entry(position=position, label=label)
+
+        if position is None and label is None:
             return 0
 
-        if entry.kind == "position":
+        if position is not None:
             if not self._cache_enabled:
                 raise KoiCacheRequiredError(
                     "Cache must be enabled for position jumps", runtime=self
                 )
-            assert entry.position is not None
-            pos = entry.position
-            if pos < 0:
+            if position < 0:
                 raise KoiPositionError(
-                    f"Position must be non-negative, got {pos}", runtime=self
+                    f"Position must be non-negative, got {position}", runtime=self
                 )
-            self._fill_unit_cache_to(unit, pos)
-            valid = pos < len(unit.commands) or (
-                allow_eof_pos and unit.eof_reached and pos == len(unit.commands)
+            self._fill_unit_cache_to(unit, position)
+            valid = position < len(unit.commands) or (
+                allow_eof_pos and unit.eof_reached and position == len(unit.commands)
             )
             if not valid:
                 raise KoiPositionError(
-                    f"Position {pos} not available (len={len(unit.commands)})",
+                    f"Position {position} not available (len={len(unit.commands)})",
                     runtime=self,
                 )
-            return pos
+            return position
 
-        if entry.kind == "label":
-            if not self._cache_enabled:
-                raise KoiCacheRequiredError(
-                    "Cache must be enabled for label jumps", runtime=self
-                )
-            assert entry.label is not None
-            target_label = entry.label
-            if target_label in unit.labels:
-                return unit.labels[target_label]
+        assert label is not None
+        if not self._cache_enabled:
+            raise KoiCacheRequiredError(
+                "Cache must be enabled for label jumps", runtime=self
+            )
+        if label in unit.labels:
+            return unit.labels[label]
 
-            extractor = find_label if find_label is not None else self._label_extractor
-            if extractor is not None:
-                while unit.labels_scanned_up_to < len(unit.commands):
-                    idx = unit.labels_scanned_up_to
-                    unit.labels_scanned_up_to += 1
-                    found = extractor(unit.commands[idx].command)
-                    if found:
-                        unit.labels.setdefault(found, idx)
-                        if found == target_label:
-                            return idx
+        extractor = find_label if find_label is not None else self._label_extractor
+        if extractor is not None:
+            while unit.labels_scanned_up_to < len(unit.commands):
+                idx = unit.labels_scanned_up_to
+                unit.labels_scanned_up_to += 1
+                found = extractor(unit.commands[idx].command)
+                if found:
+                    unit.labels.setdefault(found, idx)
+                    if found == label:
+                        return idx
 
-                while unit.parser is not None:
-                    ast = unit.parser.next_ast()
-                    if ast is None:
-                        unit.eof_reached = True
-                        unit.parser = None
-                        break
-                    idx = len(unit.commands)
-                    unit.commands.append(ast)
-                    unit.labels_scanned_up_to = idx + 1
-                    found = extractor(ast.command)
-                    if found:
-                        unit.labels.setdefault(found, idx)
-                        if found == target_label:
-                            return idx
+            while unit.parser is not None:
+                ast = unit.parser.next_ast()
+                if ast is None:
+                    unit.eof_reached = True
+                    unit.parser = None
+                    break
+                idx = len(unit.commands)
+                unit.commands.append(ast)
+                unit.labels_scanned_up_to = idx + 1
+                found = extractor(ast.command)
+                if found:
+                    unit.labels.setdefault(found, idx)
+                    if found == label:
+                        return idx
 
-            raise KoiLabelNotFoundError(target_label, unit.display_name, runtime=self)
-
-        raise KoiRuntimeError(f"Unknown entry point kind: {entry.kind}", runtime=self)
+        raise KoiLabelNotFoundError(label, unit.display_name, runtime=self)
 
     def _resolve_target_and_entry(
         self,
         target: Optional[SourceInput],
-        entry: EntryPoint,
         *,
+        position: Optional[int] = None,
+        label: Optional[str] = None,
         find_label: Optional[LabelExtractor] = None,
         allow_eof_pos: bool = False,
-    ) -> Tuple[SourceId, int]:
-        if entry.kind != "start" and not self._cache_enabled:
+    ) -> Tuple[_UnitKey, int]:
+        self._validate_entry(position=position, label=label)
+        if (position is not None or label is not None) and not self._cache_enabled:
+            kind = "position" if position is not None else "label"
             raise KoiCacheRequiredError(
-                f"Cache must be enabled for {entry.kind} entry", runtime=self
+                f"Cache must be enabled for {kind} entry", runtime=self
             )
 
         newly_created = False
@@ -1494,21 +1489,20 @@ class Runtime:
                 raise KoiRuntimeError(
                     "No active source for current target", runtime=self
                 )
-            unit_id = self._call_stack[-1].unit_id
+            unit_key = self._call_stack[-1].unit_key
         elif isinstance(target, (str, os.PathLike)):
-            target_str = os.fspath(target)
-            current_logical = self.current_source()
+            current_source = self.current_source()
             try:
-                resolved_id = self._resolver.resolve_id(target_str, current_logical)
+                resolved_id = self._resolver.resolve_id(target, current_source)
             except KoiSourceError:
                 raise
             except Exception as exc:
                 raise KoiSourceError(
-                    f"Failed to resolve source '{target_str}': {exc}", runtime=self
+                    f"Failed to resolve source '{target}': {exc}", runtime=self
                 ) from exc
 
             if self._cache_enabled and resolved_id in self._units:
-                unit_id = resolved_id
+                unit_key = resolved_id
             else:
                 try:
                     opened = self._resolver.open(resolved_id)
@@ -1526,22 +1520,20 @@ class Runtime:
                         f"Failed to parse source '{resolved_id}': {exc}", runtime=self
                     ) from exc
 
-                display_name = resolved_id.as_str() or str(resolved_id)
                 if self._cache_enabled:
                     unit_key = resolved_id
                     persistent = True
                 else:
-                    unit_key = self._alloc_anonymous_id()
+                    unit_key = self._alloc_anonymous_key()
                     persistent = False
 
                 self._units[unit_key] = _ScriptUnit(
-                    id=unit_key,
-                    resolved_id=resolved_id,
-                    display_name=display_name,
+                    key=unit_key,
+                    source_id=resolved_id,
+                    display_name=resolved_id,
                     parser=parser,
                     persistent=persistent,
                 )
-                unit_id = unit_key
                 newly_created = True
         else:
             display_name = str(getattr(target, "name", "<string>"))
@@ -1552,28 +1544,28 @@ class Runtime:
                     f"Failed to open direct source '{display_name}': {exc}",
                     runtime=self,
                 ) from exc
-            unit_key = self._alloc_anonymous_id()
+            unit_key = self._alloc_anonymous_key()
             self._units[unit_key] = _ScriptUnit(
-                id=unit_key,
-                resolved_id=None,
+                key=unit_key,
+                source_id=None,
                 display_name=display_name,
                 parser=parser,
                 persistent=False,
             )
-            unit_id = unit_key
             newly_created = True
 
         try:
             pos = self._resolve_entry_on_unit(
-                self._units[unit_id],
-                entry,
+                self._units[unit_key],
+                position=position,
+                label=label,
                 find_label=find_label,
                 allow_eof_pos=allow_eof_pos,
             )
-            return unit_id, pos
+            return unit_key, pos
         except Exception:
             if newly_created:
-                self._cleanup_unit_if_unused(unit_id)
+                self._cleanup_unit_if_unused(unit_key)
             raise
 
     # --- Public cache, inspection & control-flow API ---
@@ -1585,10 +1577,10 @@ class Runtime:
     def disable_cache(self) -> None:
         """Disable caching, clear cached commands/labels, and drop inactive cached units."""
         self._cache_enabled = False
-        active_ids = {f.unit_id for f in self._call_stack}
-        for uid in list(self._units.keys()):
-            if uid not in active_ids:
-                del self._units[uid]
+        active_keys = {f.unit_key for f in self._call_stack}
+        for key in list(self._units.keys()):
+            if key not in active_keys:
+                del self._units[key]
         for unit in self._units.values():
             unit.commands.clear()
             unit.labels.clear()
@@ -1599,30 +1591,30 @@ class Runtime:
         """Check if caching is enabled."""
         return self._cache_enabled
 
-    def invalidate_source(self, source_id: SourceId) -> None:
+    def invalidate_source(self, source_id: str) -> None:
         """Invalidate a cached source so the next load re-opens it via the resolver."""
-        is_active = any(f.unit_id == source_id for f in self._call_stack)
+        is_active = any(f.unit_key == source_id for f in self._call_stack)
         if not is_active:
             self._units.pop(source_id, None)
             return
         unit = self._units.pop(source_id, None)
         if unit is not None:
-            anon_id = self._alloc_anonymous_id()
-            unit.id = anon_id
+            anon_key = self._alloc_anonymous_key()
+            unit.key = anon_key
             unit.persistent = False
             for frame in self._call_stack:
-                if frame.unit_id == source_id:
-                    frame.unit_id = anon_id
-            self._units[anon_id] = unit
+                if frame.unit_key == source_id:
+                    frame.unit_key = anon_key
+            self._units[anon_key] = unit
 
-    def current_source(self) -> Optional[SourceId]:
-        """Return the logical SourceId of the top call frame, or None if idle."""
+    def current_source(self) -> Optional[str]:
+        """Return the canonical source ID of the top call frame, or None if idle/anonymous."""
         if not self._call_stack:
             return None
-        unit = self._units.get(self._call_stack[-1].unit_id)
+        unit = self._units.get(self._call_stack[-1].unit_key)
         if unit is None:
             return None
-        return unit.resolved_id if unit.resolved_id is not None else unit.id
+        return unit.source_id
 
     def current_position(self) -> Optional[int]:
         """Return the current command index in the top frame, or None if idle."""
@@ -1649,14 +1641,11 @@ class Runtime:
         """Return a read-only snapshot of the current script call stack."""
         result: List[CallFrameInfo] = []
         for frame in self._call_stack:
-            unit = self._units.get(frame.unit_id)
+            unit = self._units.get(frame.unit_key)
             if unit is not None:
-                logical_id = (
-                    unit.resolved_id if unit.resolved_id is not None else unit.id
-                )
                 result.append(
                     CallFrameInfo(
-                        source_id=logical_id,
+                        source_id=unit.source_id,
                         display_name=unit.display_name,
                         position=frame.current_pos,
                         location=frame.current_location,
@@ -1675,7 +1664,7 @@ class Runtime:
                 "No active call frame to register label", runtime=self
             )
         frame = self._call_stack[-1]
-        unit = self._units[frame.unit_id]
+        unit = self._units[frame.unit_key]
         pos = position if position is not None else frame.current_pos
         if pos is None or pos < 0 or pos >= len(unit.commands):
             raise KoiPositionError(
@@ -1698,12 +1687,19 @@ class Runtime:
         find_label: Optional[LabelExtractor] = None,
     ) -> NoReturn:
         """Push a new frame onto the call stack and execute it until EOF or `ret()`."""
-        entry = self._make_entry(position=position, label=label)
-        if entry.kind != "start" and not self._cache_enabled:
+        self._validate_entry(position=position, label=label)
+        if (position is not None or label is not None) and not self._cache_enabled:
+            kind = "position" if position is not None else "label"
             raise KoiCacheRequiredError(
-                f"Cache must be enabled for call to {entry.kind}", runtime=self
+                f"Cache must be enabled for call to {kind}", runtime=self
             )
-        raise CallSignal(target, entry, runtime=self, find_label=find_label)
+        raise CallSignal(
+            target,
+            runtime=self,
+            position=position,
+            label=label,
+            find_label=find_label,
+        )
 
     def jump(
         self,
@@ -1714,12 +1710,19 @@ class Runtime:
         find_label: Optional[LabelExtractor] = None,
     ) -> NoReturn:
         """Move or switch the current frame to `target` without pushing a return frame."""
-        entry = self._make_entry(position=position, label=label)
-        if entry.kind != "start" and not self._cache_enabled:
+        self._validate_entry(position=position, label=label)
+        if (position is not None or label is not None) and not self._cache_enabled:
+            kind = "position" if position is not None else "label"
             raise KoiCacheRequiredError(
-                f"Cache must be enabled for jump to {entry.kind}", runtime=self
+                f"Cache must be enabled for jump to {kind}", runtime=self
             )
-        raise JumpSignal(target, entry, runtime=self, find_label=find_label)
+        raise JumpSignal(
+            target,
+            runtime=self,
+            position=position,
+            label=label,
+            find_label=find_label,
+        )
 
     def ret(self) -> NoReturn:
         """Return early from the current execution frame."""
@@ -1749,7 +1752,7 @@ class Runtime:
             raise KoiRuntimeError("No active call frame for scanning", runtime=self)
 
         frame = self._call_stack[-1]
-        unit = self._units[frame.unit_id]
+        unit = self._units[frame.unit_key]
         pos = (
             (frame.current_pos + 1)
             if frame.current_pos is not None
@@ -1784,8 +1787,8 @@ class Runtime:
                     )
                 raise JumpSignal(
                     None,
-                    EntryPoint.at_position(target_pos),
                     runtime=self,
+                    position=target_pos,
                     allow_eof_pos=(offset > 0),
                 )
 
@@ -1801,7 +1804,7 @@ class Runtime:
             return
 
         frame = self._call_stack[-1]
-        unit = self._units[frame.unit_id]
+        unit = self._units[frame.unit_key]
         pos = (frame.current_pos + 1) if frame.current_pos is not None else 0
 
         while True:

@@ -3,7 +3,7 @@ from typing import IO, TYPE_CHECKING, Any, Callable, List, NoReturn, Optional, U
 
 from ..core import AstCommand, Command
 from ..types import StrPathLike
-from .source import CallFrameInfo, SourceId
+from .source import CallFrameInfo
 
 if TYPE_CHECKING:
     from .runtime import Runtime
@@ -49,7 +49,7 @@ def disable_cache() -> None:
     current_runtime().disable_cache()
 
 
-def invalidate_source(source_id: SourceId) -> None:
+def invalidate_source(source_id: str) -> None:
     """Invalidate a cached source in the current runtime."""
     current_runtime().invalidate_source(source_id)
 
@@ -59,8 +59,8 @@ def current_ast() -> Optional[AstCommand]:
     return current_runtime().current_ast()
 
 
-def current_source() -> Optional[SourceId]:
-    """Return the logical SourceId of the currently executing frame."""
+def current_source() -> Optional[str]:
+    """Return the canonical source ID of the currently executing frame, or None."""
     return current_runtime().current_source()
 
 

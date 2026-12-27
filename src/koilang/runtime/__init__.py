@@ -36,13 +36,14 @@ from .executor import Executor
 from .runtime import Middleware, Runtime
 from .source import (
     CallFrameInfo,
-    EntryPoint,
     ExecutionSnapshot,
     FileSourceResolver,
+    Finished,
     FrameSnapshot,
-    SourceId,
     SourceResolver,
     StepOutcome,
+    Stepped,
+    Yielded,
 )
 from .writer import Writer
 
@@ -51,9 +52,10 @@ __all__ = [
     "Middleware",
     "Executor",
     "Writer",
-    "SourceId",
-    "EntryPoint",
     "CallFrameInfo",
+    "Stepped",
+    "Yielded",
+    "Finished",
     "StepOutcome",
     "FrameSnapshot",
     "ExecutionSnapshot",

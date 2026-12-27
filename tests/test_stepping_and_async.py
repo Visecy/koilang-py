@@ -3,36 +3,35 @@ from __future__ import annotations
 import asyncio
 import io
 import json
+import os
 from typing import Any, Dict, List, Optional
 
 import pytest
 
-from koilang import ExecutionSnapshot, Runtime, StepOutcome
+from koilang import ExecutionSnapshot, Finished, Runtime, Stepped, Yielded
 from koilang.runtime import (
     KoiRuntimeError,
-    SourceId,
     current_command,
     current_runtime,
     jump_to_label,
     take_resume_value,
     yield_execution,
 )
+from koilang.types import StrPathLike
 
 
 class MemoryResolver:
     def __init__(self, files: Dict[str, str]) -> None:
         self.files = dict(files)
 
-    def resolve_id(self, target: str, current: Optional[SourceId]) -> SourceId:
-        return SourceId.named(target)
+    def resolve_id(self, target: StrPathLike, current: Optional[str]) -> str:
+        return os.fspath(target)
 
-    def open(self, source_id: SourceId) -> io.StringIO:
-        key = source_id.as_str()
-        assert key is not None
-        if key not in self.files:
-            raise FileNotFoundError(key)
-        buf = io.StringIO(self.files[key])
-        buf.name = key
+    def open(self, source_id: str) -> io.StringIO:
+        if source_id not in self.files:
+            raise FileNotFoundError(source_id)
+        buf = io.StringIO(self.files[source_id])
+        buf.name = source_id
         return buf
 
 
@@ -80,20 +79,20 @@ def test_sync_step_yield_resume_and_abort() -> None:
     assert env.log == ["@start"]
 
     o1 = rt.step()
-    assert o1.is_stepped
+    assert isinstance(o1, Stepped)
     assert env.log == ["@start", "note:a"]
 
     o2 = rt.step()
-    assert o2.is_yielded
+    assert isinstance(o2, Yielded)
     assert o2.value == {"speaker": "Alice", "text": "Pick"}
     assert rt.is_suspended
 
     o3 = rt.resume_with("option_b")
-    assert o3.is_yielded
+    assert isinstance(o3, Yielded)
     assert o3.value == {"speaker": "Bob", "text": "Done"}
 
     o4 = rt.resume()
-    assert o4.is_finished
+    assert isinstance(o4, Finished)
     assert not rt.is_running
     assert env.log == [
         "@start",
@@ -107,7 +106,7 @@ def test_sync_step_yield_resume_and_abort() -> None:
     # Abort mid-session cleans up cleanly
     env.log.clear()
     rt.start_str('#say "A" "pause"\n#note "never"')
-    assert rt.run_until_yield().is_yielded
+    assert isinstance(rt.run_until_yield(), Yielded)
     rt.abort()
     assert not rt.is_running
     assert env.log == ["@start", "say:A:pause", "@end"]
@@ -211,7 +210,7 @@ def test_multi_file_snapshot_restore_and_generator_guard() -> None:
     rt1 = Runtime(resolver=MemoryResolver(files), cache_enabled=True)
     rt1.env_enter(env1)
     rt1.start("main.koi")
-    assert rt1.run_until_yield().is_yielded
+    assert isinstance(rt1.run_until_yield(), Yielded)
 
     snap_next = rt1.snapshot()
     snap_cur = rt1.snapshot(include_current=True)
@@ -227,7 +226,7 @@ def test_multi_file_snapshot_restore_and_generator_guard() -> None:
     rt2 = Runtime(resolver=MemoryResolver(files), cache_enabled=True)
     rt2.env_enter(env2)
     rt2.restore(reloaded)
-    assert rt2.run_until_yield().is_finished
+    assert isinstance(rt2.run_until_yield(), Finished)
     assert env2.log == ["@start", "note:s2", "note:m2", "@end"]
 
     # Restore include_current: re-runs #say "Narrator" "ckpt"
@@ -236,15 +235,15 @@ def test_multi_file_snapshot_restore_and_generator_guard() -> None:
     rt3.env_enter(env3)
     rt3.restore(snap_cur)
     o = rt3.run_until_yield()
-    assert o.is_yielded and o.value["text"] == "ckpt"
-    assert rt3.resume().is_finished
+    assert isinstance(o, Yielded) and o.value["text"] == "ckpt"
+    assert isinstance(rt3.resume(), Finished)
     assert env3.log == ["@start", "say:Narrator:ckpt", "note:s2", "note:m2", "@end"]
 
     # Anonymous source rejected
     rt_anon = Runtime(cache_enabled=True)
     rt_anon.env_enter(InteractiveEnv())
     rt_anon.start_str('#say "A" "hi"')
-    assert rt_anon.run_until_yield().is_yielded
+    assert isinstance(rt_anon.run_until_yield(), Yielded)
     with pytest.raises(KoiRuntimeError, match="anonymous source"):
         rt_anon.snapshot()
     rt_anon.abort()
@@ -264,7 +263,8 @@ def test_multi_file_snapshot_restore_and_generator_guard() -> None:
     rt_g = Runtime(resolver=MemoryResolver(gfiles), cache_enabled=True)
     rt_g.env_enter(genv)
     rt_g.start("g.koi")
-    assert rt_g.run_until_yield().value == "Q1"
+    g_out = rt_g.run_until_yield()
+    assert isinstance(g_out, Yielded) and g_out.value == "Q1"
 
     with pytest.raises(KoiRuntimeError, match="suspended inside a generator"):
         rt_g.snapshot()
@@ -276,8 +276,9 @@ def test_multi_file_snapshot_restore_and_generator_guard() -> None:
     rt_g2 = Runtime(resolver=MemoryResolver(gfiles), cache_enabled=True)
     rt_g2.env_enter(genv2)
     rt_g2.restore(gsnap)
-    assert rt_g2.run_until_yield().value == "Q1"
-    assert rt_g2.resume_with("A1").is_finished
+    g_out2 = rt_g2.run_until_yield()
+    assert isinstance(g_out2, Yielded) and g_out2.value == "Q1"
+    assert isinstance(rt_g2.resume_with("A1"), Finished)
     assert genv2.calls == 1
 
 
