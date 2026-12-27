@@ -111,6 +111,16 @@ def ret() -> NoReturn:
     current_runtime().ret()
 
 
+def yield_execution(value: Any = None) -> NoReturn:
+    """Suspend script execution and yield `value` back to the caller."""
+    current_runtime().yield_execution(value)
+
+
+def take_resume_value() -> Any:
+    """Consume and return the value passed to `resume_with()` / `.send()`, or None."""
+    return current_runtime().take_resume_value()
+
+
 def jump_to_position(position: int) -> NoReturn:
     """Jump to a specific position in the current unit's cached commands."""
     current_runtime().jump_to_position(position)
