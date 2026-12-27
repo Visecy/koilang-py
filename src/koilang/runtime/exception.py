@@ -5,7 +5,7 @@ from typing import TYPE_CHECKING, Any, Callable, List, Optional, Sequence
 if TYPE_CHECKING:
     from ..core import Command
     from .runtime import Runtime
-    from .source import CallFrameInfo, EntryPoint
+    from .source import CallFrameInfo
 
 
 def _format_stack(stack: Sequence[CallFrameInfo]) -> str:
@@ -111,14 +111,16 @@ class JumpSignal(_ControlFlowSignal):
     def __init__(
         self,
         target: Any,
-        entry: EntryPoint,
         *,
         runtime: Runtime,
+        position: Optional[int] = None,
+        label: Optional[str] = None,
         find_label: Optional[Callable[[Command], Optional[str]]] = None,
         allow_eof_pos: bool = False,
     ) -> None:
         self.target = target
-        self.entry = entry
+        self.position = position
+        self.label = label
         self.find_label = find_label
         self.allow_eof_pos = allow_eof_pos
         super().__init__(runtime=runtime)
@@ -130,13 +132,15 @@ class CallSignal(_ControlFlowSignal):
     def __init__(
         self,
         target: Any,
-        entry: EntryPoint,
         *,
         runtime: Runtime,
+        position: Optional[int] = None,
+        label: Optional[str] = None,
         find_label: Optional[Callable[[Command], Optional[str]]] = None,
     ) -> None:
         self.target = target
-        self.entry = entry
+        self.position = position
+        self.label = label
         self.find_label = find_label
         super().__init__(runtime=runtime)
 

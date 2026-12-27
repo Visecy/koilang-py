@@ -1,4 +1,5 @@
 import io
+import os
 from pathlib import Path
 from typing import Dict, List, Optional
 
@@ -12,7 +13,6 @@ from koilang.runtime import (
     KoiPositionError,
     KoiSourceError,
     Runtime,
-    SourceId,
     call,
     disable_cache,
     enable_cache,
@@ -21,6 +21,7 @@ from koilang.runtime import (
     register_label,
     ret,
 )
+from koilang.types import StrPathLike
 
 
 def label_extractor(cmd: Command) -> Optional[str]:
@@ -34,16 +35,15 @@ class CountingMemoryResolver:
         self.files = dict(files)
         self.open_counts: Dict[str, int] = {}
 
-    def resolve_id(self, target: str, current: Optional[SourceId]) -> SourceId:
-        return SourceId.named(target)
+    def resolve_id(self, target: StrPathLike, current: Optional[str]) -> str:
+        return os.fspath(target)
 
-    def open(self, source_id: SourceId) -> io.StringIO:
-        key = source_id.as_str()
-        if key is None or key not in self.files:
+    def open(self, source_id: str) -> io.StringIO:
+        if source_id not in self.files:
             raise FileNotFoundError(f"not found: {source_id}")
-        self.open_counts[key] = self.open_counts.get(key, 0) + 1
-        stream = io.StringIO(self.files[key])
-        stream.name = key  # type: ignore[attr-defined]
+        self.open_counts[source_id] = self.open_counts.get(source_id, 0) + 1
+        stream = io.StringIO(self.files[source_id])
+        stream.name = source_id  # type: ignore[attr-defined]
         return stream
 
 
@@ -194,7 +194,7 @@ def test_cached_include_reuses_unit_and_invalidate_reopens() -> None:
     assert env.log == ["hi", "hi", "hi"]
     assert resolver.open_counts["common.koi"] == 1
 
-    rt.invalidate_source(SourceId.named("common.koi"))
+    rt.invalidate_source("common.koi")
     rt.execute("main.koi")
     assert resolver.open_counts["common.koi"] == 2
 
